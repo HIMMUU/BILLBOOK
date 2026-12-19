@@ -14,6 +14,10 @@ use crate::{
     auth::verified_business_member,
     error::{ApiError, AppState, bad_request, database_error, service_unavailable},
     helpers::{csv_escape, format_minor_decimal},
+    pdf::{
+        PdfBankDetails, PdfParty, PdfSummary, PdfSummaryRow, format_address_json,
+        render_summary_pdf,
+    },
 };
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -94,14 +98,65 @@ pub struct SalesSummaryParams {
 
 #[derive(sqlx::FromRow)]
 struct SalesSummaryRow {
+    id: Uuid,
     party_name: Option<String>,
     transaction_date: chrono::NaiveDate,
+    due_date: Option<chrono::NaiveDate>,
     document_number: String,
     subtotal_minor: i64,
     cgst_minor: i64,
     sgst_minor: i64,
     igst_minor: i64,
     grand_total_minor: i64,
+    amount_paid_minor: i64,
+    amount_returned_minor: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SalesSummaryEntry {
+    pub sequence: usize,
+    pub id: Uuid,
+    pub customer_name: String,
+    pub invoice_date: chrono::NaiveDate,
+    pub invoice_number: String,
+    pub amount_minor: i64,
+    pub cgst_minor: i64,
+    pub igst_minor: i64,
+    pub sgst_minor: i64,
+    pub total_minor: i64,
+    pub paid_minor: i64,
+    pub balance_minor: i64,
+    pub payment_status: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SalesSummaryReport {
+    pub title: String,
+    pub period_label: String,
+    pub rows: Vec<SalesSummaryEntry>,
+    pub total_amount_minor: i64,
+    pub total_cgst_minor: i64,
+    pub total_igst_minor: i64,
+    pub total_sgst_minor: i64,
+    pub total_grand_minor: i64,
+    pub total_paid_minor: i64,
+    pub total_balance_minor: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct SummaryBusinessRow {
+    name: String,
+    phone: Option<String>,
+    email: Option<String>,
+    gstin: Option<String>,
+    address: Option<serde_json::Value>,
+    logo_data_url: Option<String>,
+    stamp_signature_data_url: Option<String>,
+    bank_account_name: Option<String>,
+    bank_name: Option<String>,
+    bank_account_number: Option<String>,
+    bank_ifsc: Option<String>,
+    bank_branch: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -457,29 +512,13 @@ pub async fn financial_statements(
     }))
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v1/reports/sales-summary.csv",
-    params(
-        ("period" = String, Query, description = "monthly or yearly"),
-        ("year" = i32, Query, description = "Calendar year, e.g. 2026"),
-        ("month" = Option<u32>, Query, description = "Month (1-12) when period=monthly")
-    ),
-    responses((status = 200, description = "Monthly or yearly invoice summary CSV"))
-)]
-pub async fn sales_summary_csv(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(params): Query<SalesSummaryParams>,
-) -> Result<Response, ApiError> {
-    let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
-
+fn resolve_summary_period(
+    params: &SalesSummaryParams,
+) -> Result<(chrono::NaiveDate, chrono::NaiveDate, String, String, String), ApiError> {
     if !(2000..=2100).contains(&params.year) {
         return Err(bad_request("Year must be between 2000 and 2100"));
     }
-
-    let (from, to, filename) = match params.period.as_str() {
+    match params.period.as_str() {
         "monthly" => {
             let month = params
                 .month
@@ -497,33 +536,69 @@ pub async fn sales_summary_csv(
             let end = chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1)
                 .and_then(|d| d.pred_opt())
                 .ok_or_else(|| bad_request("Invalid date range"))?;
-            (
+            Ok((
                 start,
                 end,
-                format!("invoice-summary-{}-{month:02}.csv", params.year),
-            )
+                format!("invoice-summary-{}-{month:02}", params.year),
+                "MONTHLY INVOICE SUMMARY".to_owned(),
+                format!("Period: {}-{month:02} ({start} to {end})", params.year),
+            ))
         }
         "yearly" => {
             let start = chrono::NaiveDate::from_ymd_opt(params.year, 1, 1)
                 .ok_or_else(|| bad_request("Invalid year"))?;
             let end = chrono::NaiveDate::from_ymd_opt(params.year, 12, 31)
                 .ok_or_else(|| bad_request("Invalid year"))?;
-            (start, end, format!("invoice-summary-{}.csv", params.year))
+            Ok((
+                start,
+                end,
+                format!("invoice-summary-{}", params.year),
+                "YEARLY INVOICE SUMMARY".to_owned(),
+                format!("Period: {} ({start} to {end})", params.year),
+            ))
         }
-        _ => {
-            return Err(bad_request("Period must be 'monthly' or 'yearly'"));
-        }
-    };
+        _ => Err(bad_request("Period must be 'monthly' or 'yearly'")),
+    }
+}
 
-    let rows = sqlx::query_as::<_, SalesSummaryRow>(
-        r#"SELECT p.name AS party_name,
+fn derive_invoice_payment_status(row: &SalesSummaryRow) -> String {
+    if row.amount_returned_minor >= row.grand_total_minor - row.amount_paid_minor {
+        if row.amount_returned_minor > 0 {
+            "settled".to_owned()
+        } else {
+            "paid".to_owned()
+        }
+    } else if row.amount_paid_minor > 0 || row.amount_returned_minor > 0 {
+        "partial".to_owned()
+    } else if row
+        .due_date
+        .is_some_and(|d| d < chrono::Utc::now().date_naive())
+    {
+        "overdue".to_owned()
+    } else {
+        "unpaid".to_owned()
+    }
+}
+
+async fn fetch_sales_summary_rows(
+    db: &sqlx::PgPool,
+    business_id: Uuid,
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+) -> Result<Vec<SalesSummaryRow>, ApiError> {
+    sqlx::query_as::<_, SalesSummaryRow>(
+        r#"SELECT t.id,
+                  p.name AS party_name,
                   t.transaction_date,
+                  t.due_date,
                   COALESCE(t.document_number, t.id::TEXT) AS document_number,
                   t.subtotal_minor,
                   t.cgst_minor,
                   t.sgst_minor,
                   t.igst_minor,
-                  t.grand_total_minor
+                  t.grand_total_minor,
+                  t.amount_paid_minor,
+                  t.amount_returned_minor
            FROM transactions AS t
            LEFT JOIN parties AS p
                ON p.id = t.party_id AND p.business_id = t.business_id
@@ -533,28 +608,218 @@ pub async fn sales_summary_csv(
              AND t.transaction_date BETWEEN $2 AND $3
            ORDER BY t.transaction_date ASC, t.document_number ASC"#,
     )
-    .bind(member.business_id)
+    .bind(business_id)
     .bind(from)
     .bind(to)
     .fetch_all(db)
     .await
+    .map_err(database_error)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/reports/sales-summary",
+    params(
+        ("period" = String, Query, description = "monthly or yearly"),
+        ("year" = i32, Query, description = "Calendar year, e.g. 2026"),
+        ("month" = Option<u32>, Query, description = "Month (1-12) when period=monthly")
+    ),
+    responses((status = 200, description = "Monthly or yearly invoice summary JSON", body = SalesSummaryReport))
+)]
+pub async fn sales_summary_json(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<SalesSummaryParams>,
+) -> Result<Json<SalesSummaryReport>, ApiError> {
+    let db = state.db.as_ref().ok_or_else(service_unavailable)?;
+    let member = verified_business_member(db, &headers).await?;
+    let (from, to, _base, title, period_label) = resolve_summary_period(&params)?;
+    let raw_rows = fetch_sales_summary_rows(db, member.business_id, from, to).await?;
+
+    let mut total_amount_minor = 0_i64;
+    let mut total_cgst_minor = 0_i64;
+    let mut total_igst_minor = 0_i64;
+    let mut total_sgst_minor = 0_i64;
+    let mut total_grand_minor = 0_i64;
+    let mut total_paid_minor = 0_i64;
+    let mut total_balance_minor = 0_i64;
+    let mut rows = Vec::with_capacity(raw_rows.len());
+
+    for (idx, row) in raw_rows.iter().enumerate() {
+        let balance_minor = (row.grand_total_minor - row.amount_paid_minor - row.amount_returned_minor).max(0);
+        total_amount_minor += row.subtotal_minor;
+        total_cgst_minor += row.cgst_minor;
+        total_igst_minor += row.igst_minor;
+        total_sgst_minor += row.sgst_minor;
+        total_grand_minor += row.grand_total_minor;
+        total_paid_minor += row.amount_paid_minor;
+        total_balance_minor += balance_minor;
+
+        rows.push(SalesSummaryEntry {
+            sequence: idx + 1,
+            id: row.id,
+            customer_name: row
+                .party_name
+                .clone()
+                .unwrap_or_else(|| "Walk-in Customer".to_owned()),
+            invoice_date: row.transaction_date,
+            invoice_number: row.document_number.clone(),
+            amount_minor: row.subtotal_minor,
+            cgst_minor: row.cgst_minor,
+            igst_minor: row.igst_minor,
+            sgst_minor: row.sgst_minor,
+            total_minor: row.grand_total_minor,
+            paid_minor: row.amount_paid_minor,
+            balance_minor,
+            payment_status: derive_invoice_payment_status(row),
+        });
+    }
+
+    Ok(Json(SalesSummaryReport {
+        title,
+        period_label,
+        rows,
+        total_amount_minor,
+        total_cgst_minor,
+        total_igst_minor,
+        total_sgst_minor,
+        total_grand_minor,
+        total_paid_minor,
+        total_balance_minor,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/reports/sales-summary.pdf",
+    params(
+        ("period" = String, Query, description = "monthly or yearly"),
+        ("year" = i32, Query, description = "Calendar year, e.g. 2026"),
+        ("month" = Option<u32>, Query, description = "Month (1-12) when period=monthly")
+    ),
+    responses((status = 200, description = "Monthly or yearly invoice summary PDF with branding and stamp/signature"))
+)]
+pub async fn sales_summary_pdf(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<SalesSummaryParams>,
+) -> Result<Response, ApiError> {
+    let db = state.db.as_ref().ok_or_else(service_unavailable)?;
+    let member = verified_business_member(db, &headers).await?;
+    let (from, to, base_name, title, period_label) = resolve_summary_period(&params)?;
+    let raw_rows = fetch_sales_summary_rows(db, member.business_id, from, to).await?;
+
+    let biz = sqlx::query_as::<_, SummaryBusinessRow>(
+        r#"SELECT name, phone, email, gstin, address,
+                  logo_data_url, stamp_signature_data_url,
+                  bank_account_name, bank_name, bank_account_number,
+                  bank_ifsc, bank_branch
+           FROM businesses
+           WHERE id = $1"#,
+    )
+    .bind(member.business_id)
+    .fetch_one(db)
+    .await
     .map_err(database_error)?;
 
+    let pdf_rows = raw_rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| PdfSummaryRow {
+            sequence: idx + 1,
+            customer_name: row
+                .party_name
+                .clone()
+                .unwrap_or_else(|| "Walk-in".to_owned()),
+            invoice_date: row.transaction_date.to_string(),
+            invoice_number: row.document_number.clone(),
+            amount_minor: row.subtotal_minor,
+            cgst_minor: row.cgst_minor,
+            igst_minor: row.igst_minor,
+            sgst_minor: row.sgst_minor,
+            total_minor: row.grand_total_minor,
+            paid_minor: row.amount_paid_minor,
+            balance_minor: (row.grand_total_minor - row.amount_paid_minor - row.amount_returned_minor).max(0),
+            payment_status: derive_invoice_payment_status(row),
+        })
+        .collect();
+
+    let summary = PdfSummary {
+        title,
+        period_label,
+        seller: PdfParty {
+            name: biz.name,
+            contact_name: None,
+            address_lines: format_address_json(biz.address.as_ref()),
+            phone: biz.phone,
+            email: biz.email,
+            gstin: biz.gstin,
+        },
+        bank_details: PdfBankDetails {
+            account_name: biz.bank_account_name,
+            bank_name: biz.bank_name,
+            account_number: biz.bank_account_number,
+            ifsc: biz.bank_ifsc,
+            branch: biz.bank_branch,
+        },
+        logo_data_url: biz.logo_data_url,
+        stamp_signature_data_url: biz.stamp_signature_data_url,
+        rows: pdf_rows,
+    };
+
+    let bytes = render_summary_pdf(&summary);
+    let mut response = bytes.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{base_name}.pdf\"")) {
+        response.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    Ok(response)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/reports/sales-summary.csv",
+    params(
+        ("period" = String, Query, description = "monthly or yearly"),
+        ("year" = i32, Query, description = "Calendar year, e.g. 2026"),
+        ("month" = Option<u32>, Query, description = "Month (1-12) when period=monthly")
+    ),
+    responses((status = 200, description = "Monthly or yearly invoice summary CSV"))
+)]
+pub async fn sales_summary_csv(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<SalesSummaryParams>,
+) -> Result<Response, ApiError> {
+    let db = state.db.as_ref().ok_or_else(service_unavailable)?;
+    let member = verified_business_member(db, &headers).await?;
+    let (from, to, base_name, _title, _label) = resolve_summary_period(&params)?;
+    let filename = format!("{base_name}.csv");
+    let rows = fetch_sales_summary_rows(db, member.business_id, from, to).await?;
+
     let mut csv = String::from(
-        "Sequence No,Name,Invoice Date,Invoice Number,Amount,CGST,IGST,SGST,Total Amount\n",
+        "Sequence No,Name,Invoice Date,Invoice Number,Amount,CGST,IGST,SGST,Total Amount,Paid,Balance,Status\n",
     );
     let mut sum_amt = 0_i64;
     let mut sum_cgst = 0_i64;
     let mut sum_igst = 0_i64;
     let mut sum_sgst = 0_i64;
     let mut sum_total = 0_i64;
+    let mut sum_paid = 0_i64;
+    let mut sum_balance = 0_i64;
 
     for (idx, row) in rows.iter().enumerate() {
+        let balance_minor = (row.grand_total_minor - row.amount_paid_minor - row.amount_returned_minor).max(0);
         sum_amt += row.subtotal_minor;
         sum_cgst += row.cgst_minor;
         sum_igst += row.igst_minor;
         sum_sgst += row.sgst_minor;
         sum_total += row.grand_total_minor;
+        sum_paid += row.amount_paid_minor;
+        sum_balance += balance_minor;
 
         let values = [
             (idx + 1).to_string(),
@@ -566,6 +831,9 @@ pub async fn sales_summary_csv(
             format_minor_decimal(row.igst_minor),
             format_minor_decimal(row.sgst_minor),
             format_minor_decimal(row.grand_total_minor),
+            format_minor_decimal(row.amount_paid_minor),
+            format_minor_decimal(balance_minor),
+            derive_invoice_payment_status(row),
         ];
         csv.push_str(
             &values
@@ -588,6 +856,9 @@ pub async fn sales_summary_csv(
             format_minor_decimal(sum_igst),
             format_minor_decimal(sum_sgst),
             format_minor_decimal(sum_total),
+            format_minor_decimal(sum_paid),
+            format_minor_decimal(sum_balance),
+            String::new(),
         ];
         csv.push_str(
             &totals

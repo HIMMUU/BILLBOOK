@@ -166,3 +166,41 @@ export function outstandingMinor(transaction: Transaction) {
     transaction.grand_total_minor - transaction.amount_paid_minor - transaction.amount_returned_minor,
   )
 }
+
+/**
+ * Loads any browser-supported image (PNG, JPEG, WebP, GIF), composites onto white
+ * background (for transparent logos/stamps), resizes to fit maxW×maxH, and exports
+ * a compact JPEG data URL compatible with server-side PDF DCTDecode embedding.
+ */
+export async function fileToNormalizedJpegDataUrl(
+  file: File,
+  maxWidth: number,
+  maxHeight: number,
+): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Please choose an image file (PNG, JPG, or WebP).')
+  }
+  const objectUrl = URL.createObjectURL(file)
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      el.onload = () => resolve(el)
+      el.onerror = () => reject(new Error('Could not read the selected image file.'))
+      el.src = objectUrl
+    })
+    const scale = Math.min(1, maxWidth / img.width, maxHeight / img.height)
+    const width = Math.max(1, Math.round(img.width * scale))
+    const height = Math.max(1, Math.round(img.height * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Canvas is unavailable in this browser.')
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, width, height)
+    ctx.drawImage(img, 0, 0, width, height)
+    return canvas.toDataURL('image/jpeg', 0.88)
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+}

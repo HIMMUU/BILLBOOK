@@ -75,6 +75,8 @@ struct HealthResponse {
         reports::report_summary,
         reports::trial_balance,
         reports::financial_statements,
+        reports::sales_summary_json,
+        reports::sales_summary_pdf,
         reports::sales_summary_csv,
         reports::gst_register_csv
     ),
@@ -100,6 +102,8 @@ struct HealthResponse {
         sales::InvoiceCreate,
         sales::InvoiceLineCreate,
         sales::ConvertQuotationRequest,
+        sales::DocumentBankDetails,
+        sales::DocumentPaymentDetail,
         sales::DocumentDetail,
         sales::DocumentLineDetail,
         sales::DocumentPartyDetail,
@@ -120,6 +124,8 @@ struct HealthResponse {
         reports::TrialBalanceRow,
         reports::FinancialStatements,
         reports::StatementLine,
+        reports::SalesSummaryEntry,
+        reports::SalesSummaryReport,
         sales::TransactionSummary
     )),
     info(title = "BillBook API", version = "0.1.0")
@@ -317,11 +323,13 @@ async fn main() {
             "/api/v1/reports/financial-statements",
             get(reports::financial_statements),
         )
+        .route("/api/v1/reports/sales-summary", get(reports::sales_summary_json))
+        .route("/api/v1/reports/sales-summary.pdf", get(reports::sales_summary_pdf))
         .route("/api/v1/reports/sales-summary.csv", get(reports::sales_summary_csv))
         .route("/api/v1/reports/gst-register.csv", get(reports::gst_register_csv))
         .merge(SwaggerUi::new("/docs").url("/openapi.json", ApiDoc::openapi()))
         .with_state(state)
-        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(cors)
         .layer(TraceLayer::new_for_http());
 
@@ -346,10 +354,14 @@ mod tests {
     use chrono::NaiveDate;
 
     use crate::helpers::{
-        amount_in_words_inr, calculate_invoice_line, indian_financial_year, payment_account_code,
-        proportional_return_amount, split_gst, validate_gstin, validate_pan, validate_pincode,
+        amount_in_words_inr, calculate_invoice_line, decode_base64, indian_financial_year,
+        payment_account_code, proportional_return_amount, split_gst, validate_gstin,
+        validate_ifsc, validate_pan, validate_pincode,
     };
-    use crate::pdf::{PdfDocument, PdfLine, PdfParty, render_document_pdf};
+    use crate::pdf::{
+        PdfBankDetails, PdfDocument, PdfLine, PdfParty, PdfPaymentRecord, PdfSummary,
+        PdfSummaryRow, render_document_pdf, render_summary_pdf,
+    };
 
     #[test]
     fn calculates_tax_and_rounds_to_minor_unit() {
@@ -470,17 +482,18 @@ mod tests {
     #[test]
     fn generates_valid_pdf_for_invoice_and_quotation() {
         let doc = PdfDocument {
-            document_type: "quotation".to_owned(),
-            document_number: "QTN/2026/27/0001".to_owned(),
-            status: "draft".to_owned(),
+            document_type: "invoice".to_owned(),
+            document_number: "INV/2026/27/0001".to_owned(),
+            status: "finalized".to_owned(),
+            payment_status: Some("partial".to_owned()),
             transaction_date: "2026-12-19".to_owned(),
-            due_date: None,
+            due_date: Some("2027-01-05".to_owned()),
             place_of_supply: Some("27".to_owned()),
-            source_quotation_number: None,
+            source_quotation_number: Some("QTN/2026/27/0001".to_owned()),
             seller: PdfParty {
                 name: "Apex Traders".to_owned(),
                 contact_name: None,
-                address_lines: vec!["12 MG Road".to_owned(), "Mumbai".to_owned()],
+                address_lines: vec!["12 MG Road".to_owned(), "Maharashtra - 400001".to_owned()],
                 phone: Some("9876543210".to_owned()),
                 email: Some("billing@apextraders.in".to_owned()),
                 gstin: Some("27AAPFU0939F1ZV".to_owned()),
@@ -497,6 +510,16 @@ mod tests {
                 email: Some("client@corp.in".to_owned()),
                 gstin: None,
             }),
+            bank_details: PdfBankDetails {
+                account_name: Some("Apex Traders".to_owned()),
+                bank_name: Some("HDFC Bank".to_owned()),
+                account_number: Some("123456789012".to_owned()),
+                ifsc: Some("HDFC0001234".to_owned()),
+                branch: Some("Fort Mumbai".to_owned()),
+            },
+            logo_data_url: None,
+            stamp_signature_data_url: None,
+            terms_and_conditions: Some("Payment due within 15 days. Goods once sold will not be taken back.".to_owned()),
             lines: vec![PdfLine {
                 item_name: "Custom Consulting Package".to_owned(),
                 description: Some("Four-line short summary of the product deliverable.\nIncludes setup, testing, training, and post-launch support.".to_owned()),
@@ -512,6 +535,12 @@ mod tests {
                 igst_minor: 0,
                 line_total_minor: 118_000,
             }],
+            payments: vec![PdfPaymentRecord {
+                payment_date: "2026-12-19".to_owned(),
+                payment_mode: "upi".to_owned(),
+                reference: Some("UTR12345".to_owned()),
+                amount_minor: 50_000,
+            }],
             subtotal_minor: 100_000,
             discount_minor: 0,
             cgst_minor: 9_000,
@@ -519,18 +548,71 @@ mod tests {
             igst_minor: 0,
             tax_minor: 18_000,
             grand_total_minor: 118_000,
-            amount_paid_minor: 0,
-            notes: Some("Valid for 15 days.".to_owned()),
+            amount_paid_minor: 50_000,
+            notes: Some("Thank you.".to_owned()),
         };
 
         let bytes = render_document_pdf(&doc);
         assert!(bytes.starts_with(b"%PDF-1.4\n"));
         assert!(bytes.ends_with(b"%%EOF\n"));
         let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("QUOTATION"));
+        assert!(text.contains("TAX INVOICE"));
         assert!(text.contains("Client Corp"));
-        assert!(text.contains("9983"));
+        assert!(text.contains("HDFC0001234"));
+        assert!(text.contains("TERMS & CONDITIONS"));
+        assert!(text.contains("PAYMENTS RECEIVED"));
+        assert!(text.contains("Authorized Signatory"));
+        assert!(text.contains("PARTIAL"));
         assert!(text.contains("CGST"));
         assert!(text.contains("SGST"));
+    }
+
+    #[test]
+    fn generates_valid_summary_pdf_with_totals_and_signature() {
+        let summary = PdfSummary {
+            title: "MONTHLY INVOICE SUMMARY".to_owned(),
+            period_label: "Period: 2026-12 (2026-12-01 to 2026-12-31)".to_owned(),
+            seller: PdfParty {
+                name: "Apex Traders".to_owned(),
+                contact_name: None,
+                address_lines: vec!["12 MG Road, Maharashtra - 400001".to_owned()],
+                phone: Some("9876543210".to_owned()),
+                email: None,
+                gstin: None,
+            },
+            bank_details: PdfBankDetails::default(),
+            logo_data_url: None,
+            stamp_signature_data_url: None,
+            rows: vec![PdfSummaryRow {
+                sequence: 1,
+                customer_name: "Client Corp".to_owned(),
+                invoice_date: "2026-12-19".to_owned(),
+                invoice_number: "INV/2026/27/0001".to_owned(),
+                amount_minor: 100_000,
+                cgst_minor: 9_000,
+                igst_minor: 0,
+                sgst_minor: 9_000,
+                total_minor: 118_000,
+                paid_minor: 50_000,
+                balance_minor: 68_000,
+                payment_status: "partial".to_owned(),
+            }],
+        };
+
+        let bytes = render_summary_pdf(&summary);
+        assert!(bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(bytes.ends_with(b"%%EOF\n"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("MONTHLY INVOICE SUMMARY"));
+        assert!(text.contains("Authorized Signatory"));
+        assert!(!text.contains("GSTIN:")); // Omitted when tenant has no GSTIN
+    }
+
+    #[test]
+    fn validates_ifsc_and_decodes_base64() {
+        assert_eq!(validate_ifsc("hdfc0001234"), Ok("HDFC0001234".to_owned()));
+        assert!(validate_ifsc("HDFC1001234").is_err());
+        assert!(validate_ifsc("SHORT").is_err());
+        assert_eq!(decode_base64("SGVsbG8=").as_deref(), Some(&b"Hello"[..]));
     }
 }

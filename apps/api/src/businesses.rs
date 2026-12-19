@@ -15,7 +15,8 @@ use crate::{
         ApiError, AppState, bad_request, database_error, forbidden, service_unavailable,
     },
     helpers::{
-        AuditLogEntry, validate_gstin, validate_pan, validate_state_code, write_audit_log,
+        AuditLogEntry, validate_gstin, validate_ifsc, validate_image_data_url, validate_pan,
+        validate_state_code, write_audit_log,
     },
     parties::{Address, normalize_address},
 };
@@ -32,6 +33,22 @@ pub struct BusinessCreate {
     pub email: Option<String>,
     #[serde(default)]
     pub address: Option<Address>,
+    #[serde(default)]
+    pub logo_data_url: Option<String>,
+    #[serde(default)]
+    pub stamp_signature_data_url: Option<String>,
+    #[serde(default)]
+    pub bank_account_name: Option<String>,
+    #[serde(default)]
+    pub bank_name: Option<String>,
+    #[serde(default)]
+    pub bank_account_number: Option<String>,
+    #[serde(default)]
+    pub bank_ifsc: Option<String>,
+    #[serde(default)]
+    pub bank_branch: Option<String>,
+    #[serde(default)]
+    pub terms_and_conditions: Option<String>,
 }
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -44,6 +61,14 @@ pub struct Business {
     pub phone: Option<String>,
     pub email: Option<String>,
     pub address: Option<serde_json::Value>,
+    pub logo_data_url: Option<String>,
+    pub stamp_signature_data_url: Option<String>,
+    pub bank_account_name: Option<String>,
+    pub bank_name: Option<String>,
+    pub bank_account_number: Option<String>,
+    pub bank_ifsc: Option<String>,
+    pub bank_branch: Option<String>,
+    pub terms_and_conditions: Option<String>,
 }
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -56,6 +81,14 @@ pub struct BusinessMembership {
     pub phone: Option<String>,
     pub email: Option<String>,
     pub address: Option<serde_json::Value>,
+    pub logo_data_url: Option<String>,
+    pub stamp_signature_data_url: Option<String>,
+    pub bank_account_name: Option<String>,
+    pub bank_name: Option<String>,
+    pub bank_account_number: Option<String>,
+    pub bank_ifsc: Option<String>,
+    pub bank_branch: Option<String>,
+    pub terms_and_conditions: Option<String>,
     pub role: String,
 }
 
@@ -67,6 +100,22 @@ struct ValidatedBusiness {
     phone: Option<String>,
     email: Option<String>,
     address: Option<serde_json::Value>,
+    logo_data_url: Option<String>,
+    stamp_signature_data_url: Option<String>,
+    bank_account_name: Option<String>,
+    bank_name: Option<String>,
+    bank_account_number: Option<String>,
+    bank_ifsc: Option<String>,
+    bank_branch: Option<String>,
+    terms_and_conditions: Option<String>,
+}
+
+fn clean_opt(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn validate_business_fields(input: &BusinessCreate) -> Result<ValidatedBusiness, ApiError> {
@@ -75,27 +124,21 @@ fn validate_business_fields(input: &BusinessCreate) -> Result<ValidatedBusiness,
         return Err(bad_request("Business name must be between 1 and 200 characters"));
     }
 
-    let (gstin, derived_state) =
-        match input.gstin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => {
-                let (normalized, state_code) = validate_gstin(raw).map_err(bad_request)?;
-                (Some(normalized), Some(state_code))
-            }
-            None => (None, None),
-        };
+    let (gstin, derived_state) = match clean_opt(&input.gstin) {
+        Some(raw) => {
+            let (normalized, state_code) = validate_gstin(&raw).map_err(bad_request)?;
+            (Some(normalized), Some(state_code))
+        }
+        None => (None, None),
+    };
 
-    let pan = match input.pan.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(validate_pan(raw).map_err(bad_request)?),
+    let pan = match clean_opt(&input.pan) {
+        Some(raw) => Some(validate_pan(&raw).map_err(bad_request)?),
         None => gstin.as_ref().map(|g| g[2..12].to_owned()),
     };
 
-    let explicit_state = match input
-        .state_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(validate_state_code(raw).map_err(bad_request)?),
+    let explicit_state = match clean_opt(&input.state_code) {
+        Some(raw) => Some(validate_state_code(&raw).map_err(bad_request)?),
         None => None,
     };
 
@@ -116,27 +159,54 @@ fn validate_business_fields(input: &BusinessCreate) -> Result<ValidatedBusiness,
         .map(str::to_owned);
 
     let state_code = explicit_state.or(derived_state).or(addr_state);
-    let phone = input
-        .phone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let email = input
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+
+    let logo_data_url = match clean_opt(&input.logo_data_url) {
+        Some(raw) => Some(validate_image_data_url(&raw, "Logo").map_err(bad_request)?),
+        None => None,
+    };
+    let stamp_signature_data_url = match clean_opt(&input.stamp_signature_data_url) {
+        Some(raw) => {
+            Some(validate_image_data_url(&raw, "Stamp & signature").map_err(bad_request)?)
+        }
+        None => None,
+    };
+    let bank_ifsc = match clean_opt(&input.bank_ifsc) {
+        Some(raw) => Some(validate_ifsc(&raw).map_err(bad_request)?),
+        None => None,
+    };
 
     Ok(ValidatedBusiness {
         name,
         gstin,
         pan,
         state_code,
-        phone,
-        email,
+        phone: clean_opt(&input.phone),
+        email: clean_opt(&input.email),
         address,
+        logo_data_url,
+        stamp_signature_data_url,
+        bank_account_name: clean_opt(&input.bank_account_name),
+        bank_name: clean_opt(&input.bank_name),
+        bank_account_number: clean_opt(&input.bank_account_number),
+        bank_ifsc,
+        bank_branch: clean_opt(&input.bank_branch),
+        terms_and_conditions: clean_opt(&input.terms_and_conditions),
+    })
+}
+
+fn redacted_audit(business: &Business) -> serde_json::Value {
+    serde_json::json!({
+        "id": business.id,
+        "name": business.name,
+        "gstin": business.gstin,
+        "pan": business.pan,
+        "state_code": business.state_code,
+        "phone": business.phone,
+        "email": business.email,
+        "has_logo": business.logo_data_url.is_some(),
+        "has_stamp_signature": business.stamp_signature_data_url.is_some(),
+        "bank_name": business.bank_name,
+        "bank_ifsc": business.bank_ifsc,
     })
 }
 
@@ -152,7 +222,10 @@ pub async fn list_businesses(
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     let user_id = authenticated_user(db, &headers).await?;
     let businesses = sqlx::query_as::<_, BusinessMembership>(
-        r#"SELECT b.id, b.name, b.gstin, b.pan, b.state_code, b.phone, b.email, b.address, m.role
+        r#"SELECT b.id, b.name, b.gstin, b.pan, b.state_code, b.phone, b.email, b.address,
+                  b.logo_data_url, b.stamp_signature_data_url,
+                  b.bank_account_name, b.bank_name, b.bank_account_number,
+                  b.bank_ifsc, b.bank_branch, b.terms_and_conditions, m.role
            FROM businesses AS b
            JOIN memberships AS m ON m.business_id = b.id
            WHERE m.user_id = $1
@@ -184,9 +257,17 @@ pub async fn create_business(
 
     let mut tx = db.begin().await.map_err(database_error)?;
     let business = sqlx::query_as::<_, Business>(
-        r#"INSERT INTO businesses (name, gstin, pan, state_code, phone, email, address)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           RETURNING id, name, gstin, pan, state_code, phone, email, address"#,
+        r#"INSERT INTO businesses (
+               name, gstin, pan, state_code, phone, email, address,
+               logo_data_url, stamp_signature_data_url,
+               bank_account_name, bank_name, bank_account_number,
+               bank_ifsc, bank_branch, terms_and_conditions
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+           RETURNING id, name, gstin, pan, state_code, phone, email, address,
+                     logo_data_url, stamp_signature_data_url,
+                     bank_account_name, bank_name, bank_account_number,
+                     bank_ifsc, bank_branch, terms_and_conditions"#,
     )
     .bind(valid.name)
     .bind(valid.gstin)
@@ -195,6 +276,14 @@ pub async fn create_business(
     .bind(valid.phone)
     .bind(valid.email)
     .bind(valid.address)
+    .bind(valid.logo_data_url)
+    .bind(valid.stamp_signature_data_url)
+    .bind(valid.bank_account_name)
+    .bind(valid.bank_name)
+    .bind(valid.bank_account_number)
+    .bind(valid.bank_ifsc)
+    .bind(valid.bank_branch)
+    .bind(valid.terms_and_conditions)
     .fetch_one(&mut *tx)
     .await
     .map_err(database_error)?;
@@ -244,7 +333,7 @@ pub async fn create_business(
             entity_type: "business",
             entity_id: Some(business.id),
             before_data: None,
-            after_data: serde_json::to_value(&business).ok(),
+            after_data: Some(redacted_audit(&business)),
             idempotency_key: None,
         },
     )
@@ -276,7 +365,10 @@ pub async fn update_business(
 
     let mut tx = db.begin().await.map_err(database_error)?;
     let before = sqlx::query_as::<_, Business>(
-        r#"SELECT id, name, gstin, pan, state_code, phone, email, address
+        r#"SELECT id, name, gstin, pan, state_code, phone, email, address,
+                  logo_data_url, stamp_signature_data_url,
+                  bank_account_name, bank_name, bank_account_number,
+                  bank_ifsc, bank_branch, terms_and_conditions
            FROM businesses
            WHERE id = $1 AND deleted_at IS NULL
            FOR UPDATE"#,
@@ -295,9 +387,20 @@ pub async fn update_business(
                phone = $6,
                email = $7,
                address = $8,
+               logo_data_url = $9,
+               stamp_signature_data_url = $10,
+               bank_account_name = $11,
+               bank_name = $12,
+               bank_account_number = $13,
+               bank_ifsc = $14,
+               bank_branch = $15,
+               terms_and_conditions = $16,
                updated_at = NOW()
            WHERE id = $1 AND deleted_at IS NULL
-           RETURNING id, name, gstin, pan, state_code, phone, email, address"#,
+           RETURNING id, name, gstin, pan, state_code, phone, email, address,
+                     logo_data_url, stamp_signature_data_url,
+                     bank_account_name, bank_name, bank_account_number,
+                     bank_ifsc, bank_branch, terms_and_conditions"#,
     )
     .bind(member.business_id)
     .bind(valid.name)
@@ -307,6 +410,14 @@ pub async fn update_business(
     .bind(valid.phone)
     .bind(valid.email)
     .bind(valid.address)
+    .bind(valid.logo_data_url)
+    .bind(valid.stamp_signature_data_url)
+    .bind(valid.bank_account_name)
+    .bind(valid.bank_name)
+    .bind(valid.bank_account_number)
+    .bind(valid.bank_ifsc)
+    .bind(valid.bank_branch)
+    .bind(valid.terms_and_conditions)
     .fetch_one(&mut *tx)
     .await
     .map_err(database_error)?;
@@ -319,8 +430,8 @@ pub async fn update_business(
             action: "update",
             entity_type: "business",
             entity_id: Some(updated.id),
-            before_data: serde_json::to_value(&before).ok(),
-            after_data: serde_json::to_value(&updated).ok(),
+            before_data: Some(redacted_audit(&before)),
+            after_data: Some(redacted_audit(&updated)),
             idempotency_key: None,
         },
     )

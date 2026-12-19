@@ -1,8 +1,13 @@
 import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { SetupRequired } from '../components/SetupRequired'
-import { LOCAL_TODAY, downloadFile, api, formatMoney } from '../lib/api'
-import type { FinancialStatements, ReportSummary, TrialBalanceRow } from '../types'
+import { LOCAL_TODAY, api, downloadFile, formatMoney } from '../lib/api'
+import type {
+  FinancialStatements,
+  ReportSummary,
+  SalesSummaryReport,
+  TrialBalanceRow,
+} from '../types'
 
 const MONTHS = [
   { value: 1, label: 'January' },
@@ -27,10 +32,22 @@ export function ReportsPage({ enabled }: { enabled: boolean }) {
   const [summaryYear, setSummaryYear] = useState(Number(LOCAL_TODAY.slice(0, 4)))
   const [summaryMonth, setSummaryMonth] = useState(Number(LOCAL_TODAY.slice(5, 7)))
 
+  const monthParam = summaryPeriod === 'monthly' ? `&month=${summaryMonth}` : ''
+  const summaryQueryString = `period=${summaryPeriod}&year=${summaryYear}${monthParam}`
+  const summaryBaseName =
+    summaryPeriod === 'monthly'
+      ? `invoice-summary-${summaryYear}-${String(summaryMonth).padStart(2, '0')}`
+      : `invoice-summary-${summaryYear}`
+
   const summary = useQuery({
     queryKey: ['report-summary'],
     queryFn: () => api<ReportSummary>('/reports/summary'),
     enabled,
+  })
+  const invoiceSummary = useQuery({
+    queryKey: ['sales-summary', summaryPeriod, summaryYear, summaryMonth],
+    queryFn: () => api<SalesSummaryReport>(`/reports/sales-summary?${summaryQueryString}`),
+    enabled: enabled && summaryYear >= 2000 && summaryYear <= 2100,
   })
   const trialBalance = useQuery({
     queryKey: ['trial-balance'],
@@ -55,17 +72,11 @@ export function ReportsPage({ enabled }: { enabled: boolean }) {
   })
 
   const salesSummaryExport = useMutation({
-    mutationFn: () => {
-      const monthParam = summaryPeriod === 'monthly' ? `&month=${summaryMonth}` : ''
-      const filename =
-        summaryPeriod === 'monthly'
-          ? `invoice-summary-${summaryYear}-${String(summaryMonth).padStart(2, '0')}.csv`
-          : `invoice-summary-${summaryYear}.csv`
-      return downloadFile(
-        `/reports/sales-summary.csv?period=${summaryPeriod}&year=${summaryYear}${monthParam}`,
-        filename,
-      )
-    },
+    mutationFn: (format: 'csv' | 'pdf') =>
+      downloadFile(
+        `/reports/sales-summary.${format}?${summaryQueryString}`,
+        `${summaryBaseName}.${format}`,
+      ),
   })
 
   if (!enabled) return <SetupRequired />
@@ -81,16 +92,18 @@ export function ReportsPage({ enabled }: { enabled: boolean }) {
     <section className="page">
       <h1>Financial reports</h1>
       {summary.isError && <p className="error">{summary.error.message}</p>}
+      {invoiceSummary.isError && <p className="error">{invoiceSummary.error.message}</p>}
       {trialBalance.isError && <p className="error">{trialBalance.error.message}</p>}
       {statements.isError && <p className="error">{statements.error.message}</p>}
       {gstExport.isError && <p className="error">{gstExport.error.message}</p>}
       {salesSummaryExport.isError && <p className="error">{salesSummaryExport.error.message}</p>}
 
       <section className="panel">
-        <h2>Invoice Summary (Monthly / Yearly Download)</h2>
+        <h2>Invoice Summary (Monthly / Yearly — PDF with Stamp &amp; Signature + CSV)</h2>
         <p className="muted">
-          Columns included: Sequence No, Name, Invoice Date, Invoice Number, Amount, CGST, IGST,
-          SGST, Total Amount.
+          Includes Sequence No, Name, Invoice Date, Invoice Number, Amount, CGST, IGST, SGST,
+          Total Amount, Paid, Balance, and Status. PDF includes your logo, GSTIN (if provided),
+          bank details, and stamp &amp; signature.
         </p>
         <div className="form-grid">
           <label>
@@ -131,14 +144,85 @@ export function ReportsPage({ enabled }: { enabled: boolean }) {
             </label>
           )}
         </div>
-        <button
-          className="primary"
-          type="button"
-          disabled={salesSummaryExport.isPending}
-          onClick={() => salesSummaryExport.mutate()}
-        >
-          Download {summaryPeriod} summary CSV
-        </button>
+        <div className="inline-actions" style={{ marginBottom: 16 }}>
+          <button
+            className="primary"
+            type="button"
+            disabled={salesSummaryExport.isPending}
+            onClick={() => salesSummaryExport.mutate('pdf')}
+          >
+            Download {summaryPeriod} summary PDF
+          </button>
+          <button
+            type="button"
+            className="secondary-btn"
+            disabled={salesSummaryExport.isPending}
+            onClick={() => salesSummaryExport.mutate('csv')}
+          >
+            Download {summaryPeriod} summary CSV
+          </button>
+        </div>
+
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Name</th>
+                <th>Inv Date</th>
+                <th>Invoice #</th>
+                <th>Amount</th>
+                <th>CGST</th>
+                <th>IGST</th>
+                <th>SGST</th>
+                <th>Total</th>
+                <th>Paid</th>
+                <th>Balance</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invoiceSummary.data?.rows.map((row) => (
+                <tr key={row.id}>
+                  <td>{row.sequence}</td>
+                  <td>{row.customer_name}</td>
+                  <td>{row.invoice_date}</td>
+                  <td>{row.invoice_number}</td>
+                  <td>{formatMoney(row.amount_minor)}</td>
+                  <td>{formatMoney(row.cgst_minor)}</td>
+                  <td>{formatMoney(row.igst_minor)}</td>
+                  <td>{formatMoney(row.sgst_minor)}</td>
+                  <td>{formatMoney(row.total_minor)}</td>
+                  <td>{formatMoney(row.paid_minor)}</td>
+                  <td>{formatMoney(row.balance_minor)}</td>
+                  <td>
+                    <span className={`status-pill status-${row.payment_status}`}>
+                      {row.payment_status}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+              {invoiceSummary.data && invoiceSummary.data.rows.length > 0 && (
+                <tr>
+                  <th colSpan={4}>TOTAL ({invoiceSummary.data.rows.length} invoice(s))</th>
+                  <th>{formatMoney(invoiceSummary.data.total_amount_minor)}</th>
+                  <th>{formatMoney(invoiceSummary.data.total_cgst_minor)}</th>
+                  <th>{formatMoney(invoiceSummary.data.total_igst_minor)}</th>
+                  <th>{formatMoney(invoiceSummary.data.total_sgst_minor)}</th>
+                  <th>{formatMoney(invoiceSummary.data.total_grand_minor)}</th>
+                  <th>{formatMoney(invoiceSummary.data.total_paid_minor)}</th>
+                  <th>{formatMoney(invoiceSummary.data.total_balance_minor)}</th>
+                  <th></th>
+                </tr>
+              )}
+              {invoiceSummary.data?.rows.length === 0 && (
+                <tr>
+                  <td colSpan={12}>No finalized invoices in this period.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </section>
 
       <div className="panel report-controls">

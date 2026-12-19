@@ -15,6 +15,14 @@ export type Business = {
   phone: string | null
   email: string | null
   address: Address | null
+  logo_data_url: string | null
+  stamp_signature_data_url: string | null
+  bank_account_name: string | null
+  bank_name: string | null
+  bank_account_number: string | null
+  bank_ifsc: string | null
+  bank_branch: string | null
+  terms_and_conditions: string | null
 }
 
 export type BusinessMembership = Business & {
@@ -216,6 +224,35 @@ export type FinancialStatements = {
   balance_difference_minor: number
   uncosted_invoice_count: number
   uncosted_invoice_count_as_of: number
+}
+
+export type SalesSummaryEntry = {
+  sequence: number
+  id: string
+  customer_name: string
+  invoice_date: string
+  invoice_number: string
+  amount_minor: number
+  cgst_minor: number
+  igst_minor: number
+  sgst_minor: number
+  total_minor: number
+  paid_minor: number
+  balance_minor: number
+  payment_status: string
+}
+
+export type SalesSummaryReport = {
+  title: string
+  period_label: string
+  rows: SalesSummaryEntry[]
+  total_amount_minor: number
+  total_cgst_minor: number
+  total_igst_minor: number
+  total_sgst_minor: number
+  total_grand_minor: number
+  total_paid_minor: number
+  total_balance_minor: number
 }
 
 export type AppTab =

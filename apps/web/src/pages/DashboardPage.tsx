@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import type { FormEvent } from 'react'
+import type { ChangeEvent, FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { INDIAN_STATES, api, formatMoney } from '../lib/api'
+import { INDIAN_STATES, api, fileToNormalizedJpegDataUrl, formatMoney } from '../lib/api'
 import type { Address, Business, BusinessMembership, ReportSummary } from '../types'
 
 function emptyAddress(): Address {
@@ -34,6 +34,15 @@ export function DashboardPage({
   const [email, setEmail] = useState('')
   const [stateCode, setStateCode] = useState('')
   const [address, setAddress] = useState<Address>(emptyAddress)
+  const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null)
+  const [stampSignatureDataUrl, setStampSignatureDataUrl] = useState<string | null>(null)
+  const [bankAccountName, setBankAccountName] = useState('')
+  const [bankName, setBankName] = useState('')
+  const [bankAccountNumber, setBankAccountNumber] = useState('')
+  const [bankIfsc, setBankIfsc] = useState('')
+  const [bankBranch, setBankBranch] = useState('')
+  const [termsAndConditions, setTermsAndConditions] = useState('')
+  const [imageError, setImageError] = useState('')
 
   const resetForm = () => {
     setEditingId(null)
@@ -43,6 +52,15 @@ export function DashboardPage({
     setEmail('')
     setStateCode('')
     setAddress(emptyAddress())
+    setLogoDataUrl(null)
+    setStampSignatureDataUrl(null)
+    setBankAccountName('')
+    setBankName('')
+    setBankAccountNumber('')
+    setBankIfsc('')
+    setBankBranch('')
+    setTermsAndConditions('')
+    setImageError('')
   }
 
   const startEdit = (business: BusinessMembership) => {
@@ -59,6 +77,39 @@ export function DashboardPage({
       state_code: business.address?.state_code ?? business.state_code ?? '',
       pincode: business.address?.pincode ?? '',
     })
+    setLogoDataUrl(business.logo_data_url ?? null)
+    setStampSignatureDataUrl(business.stamp_signature_data_url ?? null)
+    setBankAccountName(business.bank_account_name ?? '')
+    setBankName(business.bank_name ?? '')
+    setBankAccountNumber(business.bank_account_number ?? '')
+    setBankIfsc(business.bank_ifsc ?? '')
+    setBankBranch(business.bank_branch ?? '')
+    setTermsAndConditions(business.terms_and_conditions ?? '')
+    setImageError('')
+  }
+
+  const handleImagePick = async (
+    event: ChangeEvent<HTMLInputElement>,
+    kind: 'logo' | 'stamp',
+  ) => {
+    setImageError('')
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    try {
+      const normalized = await fileToNormalizedJpegDataUrl(
+        file,
+        kind === 'logo' ? 480 : 480,
+        kind === 'logo' ? 240 : 200,
+      )
+      if (kind === 'logo') {
+        setLogoDataUrl(normalized)
+      } else {
+        setStampSignatureDataUrl(normalized)
+      }
+    } catch (error) {
+      setImageError(error instanceof Error ? error.message : 'Failed to load image')
+    }
   }
 
   const save = useMutation({
@@ -81,6 +132,14 @@ export function DashboardPage({
                 pincode: address.pincode,
               }
             : null,
+        logo_data_url: logoDataUrl,
+        stamp_signature_data_url: stampSignatureDataUrl,
+        bank_account_name: bankAccountName || null,
+        bank_name: bankName || null,
+        bank_account_number: bankAccountNumber || null,
+        bank_ifsc: bankIfsc || null,
+        bank_branch: bankBranch || null,
+        terms_and_conditions: termsAndConditions || null,
       }
       return editingId
         ? api<Business>(`/businesses/${editingId}`, {
@@ -132,7 +191,8 @@ export function DashboardPage({
                 <tr>
                   <th>Name</th>
                   <th>GSTIN</th>
-                  <th>State</th>
+                  <th>Bank / IFSC</th>
+                  <th>Branding</th>
                   <th>Role</th>
                   <th></th>
                 </tr>
@@ -140,9 +200,35 @@ export function DashboardPage({
               <tbody>
                 {businesses.map((business) => (
                   <tr key={business.id}>
-                    <td>{business.name}</td>
-                    <td>{business.gstin ?? '-'}</td>
-                    <td>{business.state_code ?? '-'}</td>
+                    <td>
+                      <strong>{business.name}</strong>
+                      {business.address?.pincode && (
+                        <div className="muted">PIN: {business.address.pincode}</div>
+                      )}
+                    </td>
+                    <td>{business.gstin ?? 'Not provided'}</td>
+                    <td>
+                      {business.bank_name || business.bank_ifsc ? (
+                        <div>
+                          <div>{business.bank_name ?? '-'}</div>
+                          {business.bank_ifsc && (
+                            <small className="muted">{business.bank_ifsc}</small>
+                          )}
+                        </div>
+                      ) : (
+                        '-'
+                      )}
+                    </td>
+                    <td>
+                      <small className="muted">
+                        {[
+                          business.logo_data_url ? 'Logo' : null,
+                          business.stamp_signature_data_url ? 'Stamp & Sign' : null,
+                        ]
+                          .filter(Boolean)
+                          .join(', ') || 'None'}
+                      </small>
+                    </td>
                     <td>{business.role}</td>
                     <td>
                       {business.id === activeBusinessId ? (
@@ -163,7 +249,7 @@ export function DashboardPage({
                             type="button"
                             onClick={() => startEdit(business)}
                           >
-                            Edit details
+                            Edit profile
                           </button>
                         )}
                     </td>
@@ -175,7 +261,13 @@ export function DashboardPage({
         </section>
       )}
       <form className="panel" onSubmit={submit}>
-        <h2>{editingId ? 'Update business details (shown on PDFs)' : 'Create a new business'}</h2>
+        <h2>
+          {editingId
+            ? 'Company Profile, Branding, Bank & Terms (Printed on Invoices, Quotations & Summary)'
+            : 'Create a new business'}
+        </h2>
+
+        <h3>Company details</h3>
         <div className="form-grid">
           <label>
             Business name
@@ -186,7 +278,7 @@ export function DashboardPage({
             />
           </label>
           <label>
-            GSTIN (optional)
+            GST number (optional — printed only if provided)
             <input
               value={gstin}
               placeholder="e.g. 27AAPFU0939F1ZV"
@@ -218,23 +310,6 @@ export function DashboardPage({
             </select>
           </label>
           <label>
-            Phone
-            <input
-              value={phone}
-              placeholder="Business phone"
-              onChange={(event) => setPhone(event.target.value)}
-            />
-          </label>
-          <label>
-            Email
-            <input
-              type="email"
-              value={email}
-              placeholder="Business email"
-              onChange={(event) => setEmail(event.target.value)}
-            />
-          </label>
-          <label>
             Address line 1
             <input
               value={address.line1}
@@ -259,11 +334,133 @@ export function DashboardPage({
               onChange={(event) => setAddress((prev) => ({ ...prev, pincode: event.target.value }))}
             />
           </label>
+          <label>
+            Phone
+            <input
+              value={phone}
+              placeholder="Business phone"
+              onChange={(event) => setPhone(event.target.value)}
+            />
+          </label>
+          <label>
+            Email
+            <input
+              type="email"
+              value={email}
+              placeholder="Business email"
+              onChange={(event) => setEmail(event.target.value)}
+            />
+          </label>
         </div>
+
+        <h3>Bank account details (shown on Quotations &amp; Invoices)</h3>
+        <div className="form-grid">
+          <label>
+            Account holder name
+            <input
+              value={bankAccountName}
+              placeholder="Company / account name"
+              onChange={(event) => setBankAccountName(event.target.value)}
+            />
+          </label>
+          <label>
+            Bank name
+            <input
+              value={bankName}
+              placeholder="e.g. HDFC Bank"
+              onChange={(event) => setBankName(event.target.value)}
+            />
+          </label>
+          <label>
+            Account number
+            <input
+              value={bankAccountNumber}
+              placeholder="Account number"
+              onChange={(event) => setBankAccountNumber(event.target.value)}
+            />
+          </label>
+          <label>
+            IFSC code
+            <input
+              value={bankIfsc}
+              placeholder="e.g. HDFC0001234"
+              maxLength={11}
+              onChange={(event) => setBankIfsc(event.target.value.toUpperCase())}
+            />
+          </label>
+          <label>
+            Branch (optional)
+            <input
+              value={bankBranch}
+              placeholder="Branch location"
+              onChange={(event) => setBankBranch(event.target.value)}
+            />
+          </label>
+        </div>
+
+        <h3>Logo &amp; Stamp / Signature (used on Invoices, Quotations &amp; Summary PDF)</h3>
+        <div className="branding-grid">
+          <div className="branding-card">
+            <label>
+              Company Logo (PNG/JPG/WebP)
+              <input
+                type="file"
+                accept="image/*"
+                onChange={(event) => handleImagePick(event, 'logo')}
+              />
+            </label>
+            {logoDataUrl && (
+              <div className="branding-preview">
+                <img src={logoDataUrl} alt="Company logo preview" />
+                <button
+                  className="text-button"
+                  type="button"
+                  onClick={() => setLogoDataUrl(null)}
+                >
+                  Remove logo
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="branding-card">
+            <label>
+              Stamp &amp; Authorized Signature (PNG/JPG/WebP)
+              <input
+                type="file"
+                accept="image/*"
+                onChange={(event) => handleImagePick(event, 'stamp')}
+              />
+            </label>
+            {stampSignatureDataUrl && (
+              <div className="branding-preview">
+                <img src={stampSignatureDataUrl} alt="Stamp and signature preview" />
+                <button
+                  className="text-button"
+                  type="button"
+                  onClick={() => setStampSignatureDataUrl(null)}
+                >
+                  Remove stamp &amp; signature
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <label className="full-width-field">
+          Invoice Terms &amp; Conditions (printed on Invoices &amp; Quotations)
+          <textarea
+            rows={4}
+            placeholder="e.g. 1. Payment due within 15 days. 2. Goods once sold will not be taken back. 3. Subject to local jurisdiction."
+            value={termsAndConditions}
+            onChange={(event) => setTermsAndConditions(event.target.value)}
+          />
+        </label>
+
+        {imageError && <p className="error">{imageError}</p>}
         {save.isError && <p className="error">{save.error.message}</p>}
         <div className="inline-actions">
           <button className="primary" type="submit" disabled={save.isPending}>
-            {editingId ? 'Save business details' : 'Create business'}
+            {editingId ? 'Save business profile' : 'Create business'}
           </button>
           {editingId && (
             <button className="text-button" type="button" onClick={resetForm}>

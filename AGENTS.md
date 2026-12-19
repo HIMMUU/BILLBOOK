@@ -23,12 +23,12 @@ BILLBOOK/
 └── apps/
     ├── api/                    # Rust backend (Axum + SQLx + utoipa)
     │   ├── Cargo.toml
-    │   ├── migrations/         # 13 SQL migrations (20261217000001..20261219000013)
+    │   ├── migrations/         # 14 SQL migrations (20261217000001..20261219000014)
     │   └── src/
     │       ├── main.rs         # Router, OpenAPI (ApiDoc), startup, unit tests
     │       ├── error.rs        # AppState, ApiError helpers
     │       ├── helpers.rs      # Tax/return/GST-split math, GSTIN/PAN/PIN validation, amount-in-words, idempotency, number_series, journal & audit_log helpers
-    │       ├── pdf.rs          # Zero-dependency pure-Rust A4 PDF 1.4 generator for invoices & quotations
+    │       ├── pdf.rs          # Zero-dependency pure-Rust A4 PDF 1.4 generator (JPEG logo & stamp/signature, bank/IFSC, terms, payment history, invoices/quotations & summary PDFs)
     │       ├── auth.rs         # signup, login, refresh, logout, JWT & RBAC guards
     │       ├── businesses.rs   # list/create/update businesses (with phone, email, address)
     │       ├── parties.rs      # create/update/list parties (contact_name, billing_address) + party_ledger
@@ -37,7 +37,7 @@ BILLBOOK/
     │       ├── purchases.rs    # finalize_purchase, purchase returns (with CGST/SGST/IGST)
     │       ├── payments.rs     # create_payment, list_payments
     │       ├── expenses.rs     # create_expense, list_expenses
-    │       └── reports.rs      # report_summary, trial_balance, financial_statements, sales-summary.csv (monthly/yearly), gst-register.csv
+    │       └── reports.rs      # report_summary, trial_balance, financial_statements, sales-summary (JSON/PDF/CSV), gst-register.csv
     └── web/                    # React + Vite + PWA frontend
         ├── package.json
         ├── vite.config.ts      # Vite + VitePWA (static precache only)

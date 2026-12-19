@@ -675,3 +675,99 @@ pub fn amount_in_words_inr(minor: i64) -> String {
         )
     }
 }
+
+pub fn validate_ifsc(raw: &str) -> Result<String, &'static str> {
+    let code = raw.trim().to_uppercase();
+    let bytes = code.as_bytes();
+    let valid = bytes.len() == 11
+        && bytes[0..4].iter().all(u8::is_ascii_uppercase)
+        && bytes[4] == b'0'
+        && bytes[5..11].iter().all(u8::is_ascii_alphanumeric);
+    if !valid {
+        return Err("IFSC code must be 11 characters in AAAA0XXXXXX format");
+    }
+    Ok(code)
+}
+
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        .collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad_c = chunk[2] == b'=';
+        let pad_d = chunk[3] == b'=';
+        let c = if pad_c { 0 } else { val(chunk[2])? };
+        let d = if pad_d { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad_c {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad_d {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub const MAX_BRANDING_IMAGE_BYTES: usize = 512 * 1024;
+
+pub fn validate_image_data_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let (prefix, b64) = if let Some(rest) = trimmed.strip_prefix("data:image/jpeg;base64,") {
+        ("data:image/jpeg;base64,", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("data:image/png;base64,") {
+        ("data:image/png;base64,", rest)
+    } else {
+        return Err(format!("{label} must be a PNG or JPEG data URL"));
+    };
+
+    let bytes = decode_base64(b64).ok_or_else(|| format!("{label} has invalid base64 image data"))?;
+    if bytes.is_empty() {
+        return Err(format!("{label} image is empty"));
+    }
+    if bytes.len() > MAX_BRANDING_IMAGE_BYTES {
+        return Err(format!("{label} image must be 512 KB or smaller"));
+    }
+    if prefix.contains("jpeg") && (bytes.len() < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+        return Err(format!("{label} is not a valid JPEG image"));
+    }
+    if prefix.contains("png")
+        && (bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n")
+    {
+        return Err(format!("{label} is not a valid PNG image"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn decode_jpeg_data_url(data_url: &str) -> Option<Vec<u8>> {
+    let b64 = data_url
+        .trim()
+        .strip_prefix("data:image/jpeg;base64,")
+        .or_else(|| data_url.trim().strip_prefix("data:image/jpg;base64,"))?;
+    let bytes = decode_base64(b64)?;
+    if bytes.len() > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        Some(bytes)
+    } else {
+        None
+    }
+}

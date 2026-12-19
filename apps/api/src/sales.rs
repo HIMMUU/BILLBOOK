@@ -23,7 +23,10 @@ use crate::{
         payment_account_code, post_journal_entry, proportional_return_amount, reserve_idempotency,
         split_gst, validate_payment_mode, validate_state_code, write_audit_log,
     },
-    pdf::{PdfDocument, PdfLine, PdfParty, format_address_json, render_document_pdf},
+    pdf::{
+        PdfBankDetails, PdfDocument, PdfLine, PdfParty, PdfPaymentRecord, format_address_json,
+        render_document_pdf,
+    },
 };
 
 #[derive(Clone, Deserialize, Serialize, ToSchema)]
@@ -119,11 +122,29 @@ pub struct DocumentPartyDetail {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct DocumentBankDetails {
+    pub account_name: Option<String>,
+    pub bank_name: Option<String>,
+    pub account_number: Option<String>,
+    pub ifsc: Option<String>,
+    pub branch: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DocumentPaymentDetail {
+    pub payment_date: chrono::NaiveDate,
+    pub payment_mode: String,
+    pub reference: Option<String>,
+    pub amount_minor: i64,
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct DocumentDetail {
     pub id: Uuid,
     pub document_type: String,
     pub document_number: Option<String>,
     pub status: String,
+    pub payment_status: String,
     pub transaction_date: chrono::NaiveDate,
     pub due_date: Option<chrono::NaiveDate>,
     pub place_of_supply: Option<String>,
@@ -137,10 +158,16 @@ pub struct DocumentDetail {
     pub tax_minor: i64,
     pub grand_total_minor: i64,
     pub amount_paid_minor: i64,
+    pub amount_returned_minor: i64,
     pub notes: Option<String>,
+    pub terms_and_conditions: Option<String>,
+    pub logo_data_url: Option<String>,
+    pub stamp_signature_data_url: Option<String>,
+    pub bank_details: DocumentBankDetails,
     pub seller: DocumentPartyDetail,
     pub buyer: Option<DocumentPartyDetail>,
     pub lines: Vec<DocumentLineDetail>,
+    pub payments: Vec<DocumentPaymentDetail>,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -1328,8 +1355,35 @@ struct DocHeaderRow {
     tax_minor: i64,
     grand_total_minor: i64,
     amount_paid_minor: i64,
+    amount_returned_minor: i64,
     notes: Option<String>,
     party_id: Option<Uuid>,
+}
+
+#[derive(sqlx::FromRow)]
+struct DocBusinessRow {
+    name: String,
+    phone: Option<String>,
+    email: Option<String>,
+    gstin: Option<String>,
+    state_code: Option<String>,
+    address: Option<serde_json::Value>,
+    logo_data_url: Option<String>,
+    stamp_signature_data_url: Option<String>,
+    bank_account_name: Option<String>,
+    bank_name: Option<String>,
+    bank_account_number: Option<String>,
+    bank_ifsc: Option<String>,
+    bank_branch: Option<String>,
+    terms_and_conditions: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct DocPaymentRow {
+    payment_date: chrono::NaiveDate,
+    payment_mode: String,
+    reference: Option<String>,
+    amount_minor: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1362,7 +1416,8 @@ async fn load_document_detail(
                   t.source_transaction_id, src.document_number AS source_quotation_number,
                   t.subtotal_minor, t.discount_minor,
                   t.cgst_minor, t.sgst_minor, t.igst_minor, t.tax_minor,
-                  t.grand_total_minor, t.amount_paid_minor, t.notes, t.party_id
+                  t.grand_total_minor, t.amount_paid_minor, t.amount_returned_minor,
+                  t.notes, t.party_id
            FROM transactions AS t
            LEFT JOIN transactions AS src ON src.id = t.source_transaction_id
            WHERE t.id = $1 AND t.business_id = $2"#,
@@ -1374,18 +1429,11 @@ async fn load_document_detail(
     .map_err(database_error)?
     .ok_or_else(|| not_found("Document not found"))?;
 
-    let biz = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<serde_json::Value>,
-        ),
-    >(
-        r#"SELECT name, phone, email, gstin, state_code, address
+    let biz = sqlx::query_as::<_, DocBusinessRow>(
+        r#"SELECT name, phone, email, gstin, state_code, address,
+                  logo_data_url, stamp_signature_data_url,
+                  bank_account_name, bank_name, bank_account_number,
+                  bank_ifsc, bank_branch, terms_and_conditions
            FROM businesses
            WHERE id = $1"#,
     )
@@ -1395,13 +1443,21 @@ async fn load_document_detail(
     .map_err(database_error)?;
 
     let seller = DocumentPartyDetail {
-        name: biz.0,
+        name: biz.name,
         contact_name: None,
-        phone: biz.1,
-        email: biz.2,
-        gstin: biz.3,
-        address: biz.5,
-        state_code: biz.4,
+        phone: biz.phone,
+        email: biz.email,
+        gstin: biz.gstin,
+        address: biz.address,
+        state_code: biz.state_code,
+    };
+
+    let bank_details = DocumentBankDetails {
+        account_name: biz.bank_account_name,
+        bank_name: biz.bank_name,
+        account_number: biz.bank_account_number,
+        ifsc: biz.bank_ifsc,
+        branch: biz.bank_branch,
     };
 
     let buyer = if let Some(pid) = header.party_id {
@@ -1493,11 +1549,56 @@ async fn load_document_detail(
         })
         .collect();
 
+    let payment_rows = sqlx::query_as::<_, DocPaymentRow>(
+        r#"SELECT p.payment_date, p.payment_mode, p.reference, pa.amount_minor
+           FROM payment_allocations AS pa
+           JOIN payments AS p ON p.id = pa.payment_id
+           WHERE pa.transaction_id = $1 AND p.business_id = $2 AND p.status = 'active'
+           ORDER BY p.payment_date ASC, p.created_at ASC"#,
+    )
+    .bind(document_id)
+    .bind(business_id)
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+
+    let payments = payment_rows
+        .into_iter()
+        .map(|p| DocumentPaymentDetail {
+            payment_date: p.payment_date,
+            payment_mode: p.payment_mode,
+            reference: p.reference,
+            amount_minor: p.amount_minor,
+        })
+        .collect();
+
+    let payment_status = if header.document_type == "quotation" {
+        header.status.clone()
+    } else if header.document_type == "sales_return" || header.document_type == "purchase_return" {
+        "returned".to_owned()
+    } else if header.amount_returned_minor >= header.grand_total_minor - header.amount_paid_minor {
+        if header.amount_returned_minor > 0 {
+            "settled".to_owned()
+        } else {
+            "paid".to_owned()
+        }
+    } else if header.amount_paid_minor > 0 || header.amount_returned_minor > 0 {
+        "partial".to_owned()
+    } else if header
+        .due_date
+        .is_some_and(|d| d < chrono::Utc::now().date_naive())
+    {
+        "overdue".to_owned()
+    } else {
+        "unpaid".to_owned()
+    };
+
     Ok(DocumentDetail {
         id: header.id,
         document_type: header.document_type,
         document_number: header.document_number,
         status: header.status,
+        payment_status,
         transaction_date: header.transaction_date,
         due_date: header.due_date,
         place_of_supply: header.place_of_supply,
@@ -1511,10 +1612,16 @@ async fn load_document_detail(
         tax_minor: header.tax_minor,
         grand_total_minor: header.grand_total_minor,
         amount_paid_minor: header.amount_paid_minor,
+        amount_returned_minor: header.amount_returned_minor,
         notes: header.notes,
+        terms_and_conditions: biz.terms_and_conditions,
+        logo_data_url: biz.logo_data_url,
+        stamp_signature_data_url: biz.stamp_signature_data_url,
+        bank_details,
         seller,
         buyer,
         lines,
+        payments,
     })
 }
 
@@ -1558,6 +1665,7 @@ pub async fn get_document_pdf(
         document_type: detail.document_type.clone(),
         document_number: doc_number.clone(),
         status: detail.status.clone(),
+        payment_status: Some(detail.payment_status.clone()),
         transaction_date: detail.transaction_date.to_string(),
         due_date: detail.due_date.map(|d| d.to_string()),
         place_of_supply: detail.place_of_supply.clone(),
@@ -1578,6 +1686,16 @@ pub async fn get_document_pdf(
             email: b.email,
             gstin: b.gstin,
         }),
+        bank_details: PdfBankDetails {
+            account_name: detail.bank_details.account_name,
+            bank_name: detail.bank_details.bank_name,
+            account_number: detail.bank_details.account_number,
+            ifsc: detail.bank_details.ifsc,
+            branch: detail.bank_details.branch,
+        },
+        logo_data_url: detail.logo_data_url,
+        stamp_signature_data_url: detail.stamp_signature_data_url,
+        terms_and_conditions: detail.terms_and_conditions,
         lines: detail
             .lines
             .into_iter()
@@ -1595,6 +1713,16 @@ pub async fn get_document_pdf(
                 sgst_minor: l.sgst_minor,
                 igst_minor: l.igst_minor,
                 line_total_minor: l.line_total_minor,
+            })
+            .collect(),
+        payments: detail
+            .payments
+            .into_iter()
+            .map(|p| PdfPaymentRecord {
+                payment_date: p.payment_date.to_string(),
+                payment_mode: p.payment_mode,
+                reference: p.reference,
+                amount_minor: p.amount_minor,
             })
             .collect(),
         subtotal_minor: detail.subtotal_minor,
