@@ -8,7 +8,7 @@ This file provides immediate context for any AI assistant or engineer continuing
 
 - **Workspace root:** `/Users/mac/Desktop/BILLBOOK`
 - **Actual git project root:** `/Users/mac/Desktop/BILLBOOK/BILLBOOK`
-- **Git status (as of 2026-12-19):** On branch `main` at `043b23c Initial commit`. Almost all application files (`apps/`, `Cargo.toml`, `package.json`, `docker-compose.yml`, etc.) are currently **uncommitted/untracked** in the working tree. Commit a clean baseline before large refactors.
+- **Git baseline:** `f5a2e24` captured the initial monolith; subsequent commits on `main` contain the modularized backend/frontend and Priority 0 fixes.
 
 ```
 BILLBOOK/
@@ -19,20 +19,34 @@ BILLBOOK/
 ├── docker-compose.yml          # Local PostgreSQL 17 (db/user/pass = billbook)
 ├── neon.ts                     # Neon branch TTL config (auth: false)
 ├── .env.example                # API_ADDRESS, CORS_ALLOWED_ORIGINS, DATABASE_URL, JWT_SECRET
-├── README.md                   # Accurate operational notes on implemented behavior
+├── README.md                   # Operational notes on implemented behavior
 └── apps/
     ├── api/                    # Rust backend (Axum + SQLx + utoipa)
     │   ├── Cargo.toml
     │   ├── migrations/         # 12 SQL migrations (20261217000001..20261217000012)
-    │   └── src/main.rs         # Entire API server + 5 unit tests (4,767 lines)
+    │   └── src/
+    │       ├── main.rs         # Router, OpenAPI (ApiDoc), startup, unit tests
+    │       ├── error.rs        # AppState, ApiError helpers
+    │       ├── helpers.rs      # Tax/return math, GSTIN/PAN validation, idempotency, number_series, journal & audit_log helpers
+    │       ├── auth.rs         # signup, login, refresh, logout, JWT & RBAC guards
+    │       ├── businesses.rs   # list_businesses, create_business
+    │       ├── parties.rs      # create/update/list parties + party_ledger
+    │       ├── items.rs        # create/update/list items, inventory, accounts
+    │       ├── sales.rs        # finalize_invoice, sales returns, list_transactions
+    │       ├── purchases.rs    # finalize_purchase, purchase returns
+    │       ├── payments.rs     # create_payment, list_payments
+    │       ├── expenses.rs     # create_expense, list_expenses
+    │       └── reports.rs      # report_summary, trial_balance, financial_statements, gst_register_csv
     └── web/                    # React + Vite + PWA frontend
         ├── package.json
         ├── vite.config.ts      # Vite + VitePWA (static precache only)
         └── src/
             ├── main.tsx        # QueryClientProvider mount
-            ├── App.tsx         # Auth + 12-tab SPA (1,361 lines)
-            ├── App.css
-            └── index.css
+            ├── App.tsx         # App shell, business switcher, sign out, navigation
+            ├── types.ts        # Shared TypeScript API models
+            ├── lib/api.ts      # Fetch + refresh wrapper, money/qty formatters
+            ├── components/     # AuthScreen, SetupRequired
+            └── pages/          # Dashboard, Parties, Items, Inventory, Sales, Purchases, DocumentReturns, Payments, Expenses, Transactions, Reports
 ```
 
 ---
@@ -43,10 +57,10 @@ BILLBOOK/
 
 | Layer | Implemented Stack | Notes |
 |---|---|---|
-| **Backend API** | Rust (edition 2024), `axum` 0.8, `sqlx` 0.8 (`tls-rustls`), `utoipa` 5 + Swagger UI | Single file `apps/api/src/main.rs`. Swagger UI at `/docs`, OpenAPI at `/openapi.json`. |
+| **Backend API** | Rust (edition 2024), `axum` 0.8, `sqlx` 0.8 (`tls-rustls`), `utoipa` 5 + Swagger UI | Modularized under `apps/api/src/`. Swagger UI at `/docs`, OpenAPI at `/openapi.json`. |
 | **Database** | PostgreSQL 17 (local Docker or Neon) | 12 SQLx migrations auto-run on API startup (`sqlx::migrate!("./migrations")`). |
-| **Auth** | Email + password (`argon2`), JWT access tokens (`15m`), rotated UUID refresh tokens (`30d`, SHA-256 hashed in `refresh_sessions`) | Requires `JWT_SECRET` >= 32 bytes at startup or panics. |
-| **Web Frontend** | React 19, TypeScript ~7.0, Vite 8, `@tanstack/react-query` v5, `vite-plugin-pwa`, `oxlint` | `@tanstack/react-router` is installed in `package.json` but not wired yet (`App.tsx` uses `useState` tabs). |
+| **Auth** | Email + password (`argon2`), JWT access tokens (`15m`), rotated UUID refresh tokens (`30d`, SHA-256 hashed in `refresh_sessions`), `/auth/logout` revocation | Requires `JWT_SECRET` >= 32 bytes at startup or panics. |
+| **Web Frontend** | React 19, TypeScript ~7.0, Vite 8, `@tanstack/react-query` v5, `vite-plugin-pwa`, `oxlint` | `@tanstack/react-router` is installed in `package.json` but `App.tsx` currently uses tab state. |
 | **Mobile / Cache / Storage** | Not present yet | No React Native app, no Redis/BullMQ, no S3 object storage. |
 
 ---
@@ -56,8 +70,11 @@ BILLBOOK/
 Run from `/Users/mac/Desktop/BILLBOOK/BILLBOOK`:
 
 ```bash
-# Rust API unit tests (currently 5 tests pass; does not require DB)
+# Rust API unit tests (9 unit tests; does not require DB)
 cargo test -p api
+
+# Rust linter
+cargo clippy -p api -- -D warnings
 
 # Web lint (oxlint)
 pnpm lint:web
@@ -103,36 +120,24 @@ pnpm dev:web
    - `5000` Purchases (`expense`)
    - `5100`–`5500` Expense accounts (`Rent`, `Salaries`, `Utilities`, `Transport`, `Other expenses`)
    - `6000` Cost of goods sold (`expense`)
-4. **Idempotency on Financial Writes:**
-   - `POST /invoices/finalize`, `POST /purchases/finalize`, `POST /purchases/returns`, `POST /invoices/returns`, `POST /payments`, and `POST /expenses` all require `Idempotency-Key` header, store SHA-256 `request_hash` in `idempotency_records`, return `409` on payload mismatch or in-flight collision, and replay the stored response (`200 OK`) on matching retry.
-5. **Sequential Document Numbering:**
-   - `number_series` uses `INSERT ... ON CONFLICT (business_id, document_type, financial_year) DO UPDATE SET next_number = next_number + 1 RETURNING ...` inside the DB transaction to avoid duplicates/gaps under concurrency. Indian FY is Apr–Mar (`YYYY/YY`).
-   - Prefixes in use: `INV` (`invoice`), `PUR` (`purchase`), `PR` (`purchase_return`), `CN` (`sales_return`).
-6. **Tenant Isolation & RBAC:**
-   - Every read/write scopes by `X-Business-ID` header checked against `memberships` (`verified_business_id`, `verified_writer_business_id`).
-   - Roles in schema: `owner`, `admin`, `salesperson`, `accountant`, `viewer`.
-   - `viewer`: read-only.
-   - `salesperson`: can write parties, items, invoices, sales returns.
-   - `owner`, `admin`, `accountant`: can also write purchases, purchase returns, payments, expenses.
-   - **Note:** Postgres Row-Level Security (RLS) is **not** enabled yet; isolation relies on application queries.
+4. **Payment Mode Cash vs. Bank Routing:**
+   - `payment_account_code(payment_mode)` routes `"cash"` to `1000` (Cash in hand) and `"upi" | "card" | "bank" | "cheque"` to `1010` (Bank account) consistently across invoices, purchases, payments, and expenses.
+5. **Idempotency on Financial Writes:**
+   - `POST /invoices/finalize`, `POST /purchases/finalize`, `POST /purchases/returns`, `POST /invoices/returns`, `POST /payments`, and `POST /expenses` all use `reserve_idempotency` / `complete_idempotency` in `helpers.rs`.
+6. **Audit Logging & Actor Tracking:**
+   - `write_audit_log` records `actor_user_id`, `action`, `entity_type`, `entity_id`, `before_data`, `after_data`, and `idempotency_key` into `audit_log` inside the same DB transaction on business, party, item, invoice, purchase, return, payment, and expense writes.
+7. **Sequential Document Numbering:**
+   - `next_document_number` in `helpers.rs` atomically increments `number_series` per Indian FY (`YYYY/YY`, Apr–Mar). Prefixes: `INV`, `PUR`, `PR`, `CN`.
+8. **Tenant Isolation & RBAC:**
+   - Every read/write scopes by `X-Business-ID` header checked against `memberships` (`verified_business_member`, `verified_writer_member`).
+   - Roles: `owner`, `admin`, `salesperson`, `accountant`, `viewer`. Postgres Row-Level Security (RLS) is **not** enabled yet; isolation relies on application queries.
 
 ---
 
-## 5. Known Quirks & Technical Debt to Know Immediately
+## 5. Remaining Limitations & Technical Debt
 
-1. **Monolithic Source Files:** `apps/api/src/main.rs` is 4,767 lines and `apps/web/src/App.tsx` is 1,361 lines. Splitting into domain modules (`auth`, `businesses`, `parties`, `items`, `sales`, `purchases`, `returns`, `payments`, `expenses`, `reports`, `accounting`) should be done early before adding Phases 5–7.
-2. **Missing Business List / Switcher Endpoint:** `POST /api/v1/businesses` exists, but **`GET /api/v1/businesses` does not exist**. `apps/web` relies solely on `localStorage.getItem('billbook-business-id')`. Logging in on a fresh browser/device leaves the user stuck without their existing business ID.
-3. **Payment Mode Accounting Inconsistency:**
-   - `create_expense` credits `1000` (Cash) for `"cash"` and `1010` (Bank) for `"upi" | "card" | "bank" | "cheque"`.
-   - `finalize_invoice`, `finalize_purchase`, and `create_payment` currently hardcode account **`1000` (Cash in hand)** even when `payment_mode` is `upi`/`bank`/`card`/`cheque`!
-4. **Unused Pre-Created Schema Tables & Columns:**
-   - `audit_log` table exists (`01`), but `main.rs` **never inserts into `audit_log`**, and several `created_by` / `actor_user_id` columns are passed `NULL` or omitted.
-   - `tax_rules` table exists (`02`), unused.
-   - `parties` columns (`credit_limit_minor`, `credit_period_days`, `billing_address`, `shipping_address`, `notes`) exist (`02`), not exposed in `Party` / `PartyCreate`.
-   - `items` columns (`item_type`, `mrp_minor`, `tax_inclusive`, `opening_stock`) exist (`02`), not exposed in `Item` / `ItemCreate`.
-   - `stock_ledger` columns (`godown_id`, `batch_id`, `serial_number`) exist (`03`), unused.
-   - `transactions` columns (`round_off_minor`, `cancelled_at`, `cancellation_reason`) exist (`02`), unused (all created transactions are immediately `'finalized'`; no drafts/edits/cancellations yet).
-5. **COGS Snapshot Limitation:** Sales record `unit_cost_minor` from `items.purchase_price_minor` at invoice time (price snapshot, not FIFO or weighted-average). `FinancialStatements` surfaces `uncosted_invoice_count` warnings when historical/zero-cost lines exist.
-6. **GST Aggregate Limitation:** `tax_minor` is stored as a single aggregate number; CGST/SGST/IGST/Cess split is not implemented yet. `GET /api/v1/reports/gst-register.csv` explicitly labels output as `aggregate_tax_minor_not_split_by_component` and warns it is not filing-ready.
-7. **No Logout in Web UI:** `App.tsx` clears tokens on 401 refresh failure, but has no Sign Out button.
-8. **Offline Behavior:** PWA precaches static assets only; `api()` throws immediately when `!navigator.onLine`, and a banner warns users that offline changes are not queued or saved.
+1. **No Live DB Integration Tests Yet:** Unit tests cover math, GSTIN/PAN validation, FY calculation, and payment routing, but automated tests against a real PostgreSQL instance (concurrency, RBAC matrix, trial balance reconciliation) are still needed.
+2. **COGS Snapshot Limitation:** Sales record `unit_cost_minor` from `items.purchase_price_minor` at sale time (snapshot, not weighted-average or FIFO). `FinancialStatements` surfaces `uncosted_invoice_count` warnings.
+3. **GST Aggregate Limitation:** `tax_minor` is stored as a single aggregate number; CGST/SGST/IGST/Cess split is not implemented yet. `GET /api/v1/reports/gst-register.csv` is an internal aggregate register, not filing-ready.
+4. **Unused Schema Tables/Columns:** `tax_rules` (02), `parties.billing_address`/`shipping_address`, `items.tax_inclusive`/`opening_stock`, `stock_ledger.godown_id`/`batch_id`/`serial_number`, `transactions.round_off_minor`/`cancelled_at`, `payments.cancelled_at` exist in DB migrations but are not yet wired.
+5. **Offline Behavior:** PWA precaches static assets only; `api()` throws immediately when `!navigator.onLine`, and a banner warns users that offline changes are not queued or saved.

@@ -1,0 +1,416 @@
+use axum::http::HeaderMap;
+use chrono::{Datelike, NaiveDate};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use sqlx::{Executor, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::error::{ApiError, bad_request, conflict, database_error, internal_error};
+
+pub enum IdempotencyOutcome<T> {
+    Reserved,
+    Replay(T),
+}
+
+pub fn extract_idempotency_key(headers: &HeaderMap) -> Result<&str, ApiError> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 200)
+        .ok_or_else(|| bad_request("A valid Idempotency-Key header is required"))
+}
+
+pub fn hash_request_payload<T: Serialize>(input: &T, context: &str) -> Result<String, ApiError> {
+    let serialized = serde_json::to_vec(input).map_err(|error| {
+        tracing::error!(error = %error, context, "failed to serialize request payload");
+        internal_error(format!("Could not process {context}"))
+    })?;
+    Ok(format!("{:x}", Sha256::digest(serialized)))
+}
+
+pub async fn reserve_idempotency<T: DeserializeOwned>(
+    tx: &mut Transaction<'_, Postgres>,
+    business_id: Uuid,
+    actor_user_id: Uuid,
+    idempotency_key: &str,
+    request_hash: &str,
+    context: &str,
+) -> Result<IdempotencyOutcome<T>, ApiError> {
+    let reservation = sqlx::query(
+        r#"INSERT INTO idempotency_records (business_id, actor_user_id, key, request_hash)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (business_id, key) DO NOTHING"#,
+    )
+    .bind(business_id)
+    .bind(actor_user_id)
+    .bind(idempotency_key)
+    .bind(request_hash)
+    .execute(&mut **tx)
+    .await
+    .map_err(database_error)?;
+
+    if reservation.rows_affected() > 0 {
+        return Ok(IdempotencyOutcome::Reserved);
+    }
+
+    let prior = sqlx::query_as::<_, (String, Option<serde_json::Value>)>(
+        r#"SELECT request_hash, response_body
+           FROM idempotency_records
+           WHERE business_id = $1 AND key = $2
+           FOR UPDATE"#,
+    )
+    .bind(business_id)
+    .bind(idempotency_key)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(database_error)?;
+
+    if prior.0 != request_hash {
+        return Err(conflict("Idempotency-Key was already used with a different request"));
+    }
+
+    let Some(response_body) = prior.1 else {
+        return Err(conflict(format!("Matching {context} is still in progress")));
+    };
+
+    let stored: T = serde_json::from_value(response_body).map_err(|error| {
+        tracing::error!(error = %error, context, "stored idempotency response is invalid");
+        internal_error(format!("Stored {context} response is invalid"))
+    })?;
+    Ok(IdempotencyOutcome::Replay(stored))
+}
+
+pub async fn complete_idempotency<T: Serialize>(
+    tx: &mut Transaction<'_, Postgres>,
+    business_id: Uuid,
+    idempotency_key: &str,
+    status_code: i16,
+    response: &T,
+    context: &str,
+) -> Result<(), ApiError> {
+    let response_body = serde_json::to_value(response).map_err(|error| {
+        tracing::error!(error = %error, context, "failed to serialize response");
+        internal_error(format!("Could not save {context} response"))
+    })?;
+    sqlx::query(
+        r#"UPDATE idempotency_records
+           SET response_status = $3, response_body = $4
+           WHERE business_id = $1 AND key = $2"#,
+    )
+    .bind(business_id)
+    .bind(idempotency_key)
+    .bind(status_code)
+    .bind(response_body)
+    .execute(&mut **tx)
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+pub fn indian_financial_year(date: NaiveDate) -> String {
+    let calendar_year = date.year();
+    let (year, next_year) = if date.month() >= 4 {
+        (calendar_year, calendar_year + 1)
+    } else {
+        (calendar_year - 1, calendar_year)
+    };
+    format!("{}/{}", year, next_year % 100)
+}
+
+pub async fn next_document_number(
+    tx: &mut Transaction<'_, Postgres>,
+    business_id: Uuid,
+    document_type: &str,
+    default_prefix: &str,
+    date: NaiveDate,
+) -> Result<String, ApiError> {
+    let financial_year = indian_financial_year(date);
+    let series = sqlx::query_as::<_, (i64, String, i32)>(
+        r#"INSERT INTO number_series (
+               business_id, document_type, prefix, financial_year, next_number, padding
+           )
+           VALUES ($1, $2, $3, $4, 2, 4)
+           ON CONFLICT (business_id, document_type, financial_year)
+           DO UPDATE SET next_number = number_series.next_number + 1
+           RETURNING next_number - 1, prefix, padding"#,
+    )
+    .bind(business_id)
+    .bind(document_type)
+    .bind(default_prefix)
+    .bind(&financial_year)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(database_error)?;
+
+    Ok(format!(
+        "{}/{}/{:0width$}",
+        series.1,
+        financial_year,
+        series.0,
+        width = series.2.max(1) as usize
+    ))
+}
+
+pub async fn post_journal_entry(
+    tx: &mut Transaction<'_, Postgres>,
+    business_id: Uuid,
+    transaction_id: Option<Uuid>,
+    entry_date: NaiveDate,
+    description: &str,
+    created_by: Option<Uuid>,
+    lines: &[(&str, i64, i64)],
+) -> Result<Uuid, ApiError> {
+    let journal_entry_id = sqlx::query_scalar::<_, Uuid>(
+        r#"INSERT INTO journal_entries (
+               business_id, transaction_id, entry_date, description, created_by
+           )
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id"#,
+    )
+    .bind(business_id)
+    .bind(transaction_id)
+    .bind(entry_date)
+    .bind(description)
+    .bind(created_by)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(database_error)?;
+
+    for &(account_code, debit_minor, credit_minor) in lines {
+        if debit_minor == 0 && credit_minor == 0 {
+            continue;
+        }
+        let account_id = sqlx::query_scalar::<_, Uuid>(
+            r#"SELECT id FROM accounts
+               WHERE business_id = $1 AND code = $2 AND active = TRUE"#,
+        )
+        .bind(business_id)
+        .bind(account_code)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| internal_error("Required accounting account is missing"))?;
+
+        sqlx::query(
+            r#"INSERT INTO journal_lines (
+                   journal_entry_id, account_id, debit_minor, credit_minor
+               )
+               VALUES ($1, $2, $3, $4)"#,
+        )
+        .bind(journal_entry_id)
+        .bind(account_id)
+        .bind(debit_minor)
+        .bind(credit_minor)
+        .execute(&mut **tx)
+        .await
+        .map_err(database_error)?;
+    }
+
+    Ok(journal_entry_id)
+}
+
+pub struct AuditLogEntry<'a> {
+    pub business_id: Uuid,
+    pub actor_user_id: Uuid,
+    pub action: &'a str,
+    pub entity_type: &'a str,
+    pub entity_id: Option<Uuid>,
+    pub before_data: Option<serde_json::Value>,
+    pub after_data: Option<serde_json::Value>,
+    pub idempotency_key: Option<&'a str>,
+}
+
+pub async fn write_audit_log<'e, 'a, E>(
+    executor: E,
+    entry: AuditLogEntry<'a>,
+) -> Result<(), ApiError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    sqlx::query(
+        r#"INSERT INTO audit_log (
+               business_id, actor_user_id, action, entity_type, entity_id,
+               before_data, after_data, idempotency_key
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
+    )
+    .bind(entry.business_id)
+    .bind(entry.actor_user_id)
+    .bind(entry.action)
+    .bind(entry.entity_type)
+    .bind(entry.entity_id)
+    .bind(entry.before_data)
+    .bind(entry.after_data)
+    .bind(entry.idempotency_key)
+    .execute(executor)
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+pub fn validate_payment_mode(mode: &str) -> Result<(), ApiError> {
+    if matches!(mode, "cash" | "upi" | "card" | "bank" | "cheque") {
+        Ok(())
+    } else {
+        Err(bad_request("Unsupported payment mode"))
+    }
+}
+
+pub fn payment_account_code(payment_mode: &str) -> &'static str {
+    if payment_mode == "cash" {
+        "1000"
+    } else {
+        "1010"
+    }
+}
+
+pub fn calculate_invoice_line(
+    quantity_minor: i64,
+    unit_price_minor: i64,
+    discount_minor: i64,
+    tax_rate_basis_points: i32,
+) -> Result<(i64, i64, i64), &'static str> {
+    if quantity_minor <= 0 {
+        return Err("Line quantity must be positive");
+    }
+    if unit_price_minor < 0 {
+        return Err("Item price cannot be negative");
+    }
+    if discount_minor < 0 {
+        return Err("Line discount cannot be negative");
+    }
+    if !(0..=10_000).contains(&tax_rate_basis_points) {
+        return Err("Tax rate must be between 0 and 100 percent");
+    }
+
+    let gross = quantity_minor
+        .checked_mul(unit_price_minor)
+        .ok_or("Line amount exceeds the supported range")?
+        / 1_000;
+    if discount_minor > gross {
+        return Err("Line discount cannot exceed the line amount");
+    }
+    let net = gross - discount_minor;
+    let tax_product = net
+        .checked_mul(i64::from(tax_rate_basis_points))
+        .ok_or("Tax amount exceeds the supported range")?;
+    let tax = tax_product
+        .checked_add(5_000)
+        .ok_or("Tax amount exceeds the supported range")?
+        / 10_000;
+    let total = net
+        .checked_add(tax)
+        .ok_or("Line total exceeds the supported range")?;
+    Ok((net, tax, total))
+}
+
+pub fn proportional_return_amount(
+    source_amount_minor: i64,
+    returned_amount_minor: i64,
+    source_quantity_minor: i64,
+    returned_quantity_minor: i64,
+    requested_quantity_minor: i64,
+) -> Result<i64, &'static str> {
+    if source_amount_minor < 0
+        || returned_amount_minor < 0
+        || source_quantity_minor <= 0
+        || returned_quantity_minor < 0
+        || returned_quantity_minor >= source_quantity_minor
+        || requested_quantity_minor <= 0
+        || requested_quantity_minor > source_quantity_minor - returned_quantity_minor
+        || returned_amount_minor > source_amount_minor
+    {
+        return Err("Return quantity or value is outside the source line");
+    }
+
+    let remaining_quantity = source_quantity_minor - returned_quantity_minor;
+    let remaining_amount = source_amount_minor - returned_amount_minor;
+    if requested_quantity_minor == remaining_quantity {
+        return Ok(remaining_amount);
+    }
+    let amount = i128::from(source_amount_minor)
+        .checked_mul(i128::from(requested_quantity_minor))
+        .ok_or("Return amount exceeds the supported range")?
+        / i128::from(source_quantity_minor);
+    i64::try_from(amount).map_err(|_| "Return amount exceeds the supported range")
+}
+
+pub fn validate_gstin(raw: &str) -> Result<(String, String), &'static str> {
+    let gstin = raw.trim().to_uppercase();
+    let bytes = gstin.as_bytes();
+    if bytes.len() != 15 {
+        return Err("GSTIN must be 15 characters");
+    }
+
+    let is_valid_structure = bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2..7].iter().all(u8::is_ascii_uppercase)
+        && bytes[7..11].iter().all(u8::is_ascii_digit)
+        && bytes[11].is_ascii_uppercase()
+        && (bytes[12].is_ascii_digit() && bytes[12] != b'0' || bytes[12].is_ascii_uppercase())
+        && bytes[13] == b'Z'
+        && (bytes[14].is_ascii_digit() || bytes[14].is_ascii_uppercase());
+
+    if !is_valid_structure {
+        return Err("GSTIN format is invalid");
+    }
+
+    let state_code = &gstin[0..2];
+    let state_num: u8 = state_code.parse().map_err(|_| "Invalid GSTIN state code")?;
+    if !((1..=38).contains(&state_num) || state_num == 97 || state_num == 99) {
+        return Err("GSTIN state code is out of range");
+    }
+
+    let char_value = |byte: u8| -> Option<u32> {
+        match byte {
+            b'0'..=b'9' => Some(u32::from(byte - b'0')),
+            b'A'..=b'Z' => Some(u32::from(byte - b'A') + 10),
+            _ => None,
+        }
+    };
+    let mut sum = 0_u32;
+    for (idx, &byte) in bytes[0..14].iter().enumerate() {
+        let value = char_value(byte).ok_or("GSTIN contains invalid characters")?;
+        let factor = if idx % 2 == 0 { 1 } else { 2 };
+        let product = value * factor;
+        sum += (product / 36) + (product % 36);
+    }
+    let expected = (36 - (sum % 36)) % 36;
+    let actual = char_value(bytes[14]).ok_or("GSTIN check digit is invalid")?;
+    if actual != expected {
+        return Err("GSTIN check digit is invalid");
+    }
+
+    Ok((gstin.clone(), state_code.to_owned()))
+}
+
+pub fn validate_pan(raw: &str) -> Result<String, &'static str> {
+    let pan = raw.trim().to_uppercase();
+    let bytes = pan.as_bytes();
+    let valid = bytes.len() == 10
+        && bytes[0..5].iter().all(u8::is_ascii_uppercase)
+        && bytes[5..9].iter().all(u8::is_ascii_digit)
+        && bytes[9].is_ascii_uppercase();
+    if !valid {
+        return Err("PAN must be 10 characters in AAAAA9999A format");
+    }
+    Ok(pan)
+}
+
+pub fn validate_state_code(raw: &str) -> Result<String, &'static str> {
+    let code = raw.trim().to_owned();
+    let bytes = code.as_bytes();
+    if bytes.len() != 2 || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err("State code must be a 2-digit GST state code");
+    }
+    let num: u8 = code.parse().map_err(|_| "State code is invalid")?;
+    if !((1..=38).contains(&num) || num == 97 || num == 99) {
+        return Err("State code is out of range");
+    }
+    Ok(code)
+}
+
+pub fn csv_escape(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}

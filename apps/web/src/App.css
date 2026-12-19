@@ -53,6 +53,17 @@
   color: #6b7280;
 }
 
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.business-select {
+  min-height: 36px;
+  padding: 4px 10px;
+}
+
 .business-id {
   border-radius: 999px;
   background: #dcfce7;
@@ -60,6 +71,7 @@
   padding: 6px 10px;
   font-size: 13px;
   font-weight: 700;
+  text-transform: capitalize;
 }
 
 .page {
@@ -136,6 +148,10 @@
   grid-template-columns: minmax(180px, 2fr) minmax(120px, 1fr) auto auto;
   align-items: end;
   gap: 12px;
+}
+
+.sales-line {
+  grid-template-columns: minmax(180px, 2fr) minmax(100px, 1fr) minmax(100px, 1fr) auto auto;
 }
 
 .document-line-total {
@@ -219,6 +235,16 @@ select {
   display: grid;
   grid-template-columns: minmax(180px, 2fr) minmax(120px, 1fr) auto;
   gap: 12px;
+}
+
+.party-form {
+  grid-template-columns: minmax(160px, 2fr) repeat(3, minmax(120px, 1fr)) auto;
+}
+
+.inline-actions {
+  display: flex;
+  gap: 12px;
+  align-items: center;
 }
 
 .item-form {
@@ -310,6 +336,8 @@ td {
   .report-controls,
   .form-grid,
   .document-line,
+  .sales-line,
+  .party-form,
   .inline-form {
     grid-template-columns: 1fr;
   }
