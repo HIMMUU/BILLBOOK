@@ -1,0 +1,17 @@
+{
+  "name": "billbook",
+  "private": true,
+  "scripts": {
+    "build": "npm run build:web && npm run build:api",
+    "dev:web": "pnpm --dir apps/web dev",
+    "build:web": "pnpm --dir apps/web build",
+    "lint:web": "pnpm --dir apps/web lint",
+    "dev:api": "cargo run -p api",
+    "build:api": "cargo build -p api",
+    "check": "pnpm lint:web && pnpm build:web && cargo check -p api"
+  },
+  "dependencies": {
+    "@neon/config": "^1.16.0",
+    "@neon/env": "^2.1.27"
+  }
+}
