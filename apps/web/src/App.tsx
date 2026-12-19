@@ -11,6 +11,7 @@ import { ItemsPage } from './pages/ItemsPage'
 import { PartiesPage } from './pages/PartiesPage'
 import { PaymentsPage } from './pages/PaymentsPage'
 import { PurchasesPage } from './pages/PurchasesPage'
+import { QuotationsPage } from './pages/QuotationsPage'
 import { ReportsPage } from './pages/ReportsPage'
 import { SalesPage } from './pages/SalesPage'
 import { TransactionsPage } from './pages/TransactionsPage'
@@ -21,6 +22,7 @@ const NAV_ITEMS: { id: AppTab; label: string }[] = [
   { id: 'parties', label: 'Parties' },
   { id: 'items', label: 'Items' },
   { id: 'inventory', label: 'Inventory' },
+  { id: 'quotations', label: 'Quotations' },
   { id: 'sales', label: 'Sales' },
   { id: 'purchases', label: 'Purchases' },
   { id: 'returns', label: 'Purchase returns' },
@@ -204,7 +206,12 @@ function App() {
         {tab === 'parties' && <PartiesPage enabled={Boolean(resolvedBusinessId)} />}
         {tab === 'items' && <ItemsPage enabled={Boolean(resolvedBusinessId)} />}
         {tab === 'inventory' && <InventoryPage enabled={Boolean(resolvedBusinessId)} />}
-        {tab === 'sales' && <SalesPage enabled={Boolean(resolvedBusinessId)} />}
+        {tab === 'quotations' && (
+          <QuotationsPage enabled={Boolean(resolvedBusinessId)} business={activeBusiness} />
+        )}
+        {tab === 'sales' && (
+          <SalesPage enabled={Boolean(resolvedBusinessId)} business={activeBusiness} />
+        )}
         {tab === 'purchases' && <PurchasesPage enabled={Boolean(resolvedBusinessId)} />}
         {tab === 'returns' && (
           <DocumentReturnsPage enabled={Boolean(resolvedBusinessId)} kind="purchase" />

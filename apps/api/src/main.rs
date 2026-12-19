@@ -6,6 +6,7 @@ mod helpers;
 mod items;
 mod parties;
 mod payments;
+mod pdf;
 mod purchases;
 mod reports;
 mod sales;
@@ -45,6 +46,7 @@ struct HealthResponse {
         auth::logout,
         businesses::list_businesses,
         businesses::create_business,
+        businesses::update_business,
         parties::create_party,
         parties::update_party,
         parties::list_parties,
@@ -54,7 +56,12 @@ struct HealthResponse {
         items::list_items,
         items::list_inventory,
         items::list_accounts,
+        sales::create_quotation,
+        sales::list_quotations,
+        sales::convert_quotation_to_invoice,
         sales::finalize_invoice,
+        sales::get_document_detail,
+        sales::get_document_pdf,
         purchases::finalize_purchase,
         purchases::list_purchase_returnable_lines,
         purchases::create_purchase_return,
@@ -68,6 +75,7 @@ struct HealthResponse {
         reports::report_summary,
         reports::trial_balance,
         reports::financial_statements,
+        reports::sales_summary_csv,
         reports::gst_register_csv
     ),
     components(schemas(
@@ -80,6 +88,7 @@ struct HealthResponse {
         auth::RefreshCreate,
         auth::LogoutCreate,
         auth::AuthResponse,
+        parties::Address,
         parties::Party,
         parties::PartyCreate,
         parties::PartyLedgerEntry,
@@ -90,6 +99,10 @@ struct HealthResponse {
         sales::Invoice,
         sales::InvoiceCreate,
         sales::InvoiceLineCreate,
+        sales::ConvertQuotationRequest,
+        sales::DocumentDetail,
+        sales::DocumentLineDetail,
+        sales::DocumentPartyDetail,
         purchases::PurchaseCreate,
         purchases::PurchaseReturnLineCreate,
         purchases::PurchaseReturnCreate,
@@ -256,6 +269,7 @@ async fn main() {
             "/api/v1/businesses",
             get(businesses::list_businesses).post(businesses::create_business),
         )
+        .route("/api/v1/businesses/{business_id}", put(businesses::update_business))
         .route(
             "/api/v1/parties",
             get(parties::list_parties).post(parties::create_party),
@@ -266,6 +280,16 @@ async fn main() {
         .route("/api/v1/items/{item_id}", put(items::update_item))
         .route("/api/v1/inventory", get(items::list_inventory))
         .route("/api/v1/accounts", get(items::list_accounts))
+        .route(
+            "/api/v1/quotations",
+            get(sales::list_quotations).post(sales::create_quotation),
+        )
+        .route(
+            "/api/v1/quotations/{quotation_id}/convert",
+            post(sales::convert_quotation_to_invoice),
+        )
+        .route("/api/v1/documents/{document_id}", get(sales::get_document_detail))
+        .route("/api/v1/documents/{document_id}/pdf", get(sales::get_document_pdf))
         .route("/api/v1/invoices/finalize", post(sales::finalize_invoice))
         .route("/api/v1/purchases/finalize", post(purchases::finalize_purchase))
         .route(
@@ -293,6 +317,7 @@ async fn main() {
             "/api/v1/reports/financial-statements",
             get(reports::financial_statements),
         )
+        .route("/api/v1/reports/sales-summary.csv", get(reports::sales_summary_csv))
         .route("/api/v1/reports/gst-register.csv", get(reports::gst_register_csv))
         .merge(SwaggerUi::new("/docs").url("/openapi.json", ApiDoc::openapi()))
         .with_state(state)
@@ -321,9 +346,10 @@ mod tests {
     use chrono::NaiveDate;
 
     use crate::helpers::{
-        calculate_invoice_line, indian_financial_year, payment_account_code,
-        proportional_return_amount, validate_gstin, validate_pan,
+        amount_in_words_inr, calculate_invoice_line, indian_financial_year, payment_account_code,
+        proportional_return_amount, split_gst, validate_gstin, validate_pan, validate_pincode,
     };
+    use crate::pdf::{PdfDocument, PdfLine, PdfParty, render_document_pdf};
 
     #[test]
     fn calculates_tax_and_rounds_to_minor_unit() {
@@ -405,5 +431,106 @@ mod tests {
         assert_eq!(payment_account_code("bank"), "1010");
         assert_eq!(payment_account_code("card"), "1010");
         assert_eq!(payment_account_code("cheque"), "1010");
+    }
+
+    #[test]
+    fn splits_gst_intra_state_and_inter_state_without_rounding_loss() {
+        let intra = split_gst(1_001, Some("27"), Some("27"));
+        assert_eq!((intra.cgst_minor, intra.sgst_minor, intra.igst_minor), (500, 501, 0));
+        assert!(!intra.is_inter_state);
+
+        let inter = split_gst(1_800, Some("27"), Some("29"));
+        assert_eq!((inter.cgst_minor, inter.sgst_minor, inter.igst_minor), (0, 0, 1_800));
+        assert!(inter.is_inter_state);
+
+        let none = split_gst(0, Some("27"), Some("29"));
+        assert_eq!((none.cgst_minor, none.sgst_minor, none.igst_minor), (0, 0, 0));
+    }
+
+    #[test]
+    fn validates_indian_pincode() {
+        assert_eq!(validate_pincode("400001"), Ok("400001".to_owned()));
+        assert!(validate_pincode("012345").is_err());
+        assert!(validate_pincode("40001").is_err());
+    }
+
+    #[test]
+    fn formats_amount_in_indian_words() {
+        assert_eq!(amount_in_words_inr(0), "Rupees Zero Only");
+        assert_eq!(
+            amount_in_words_inr(125_050),
+            "Rupees One Thousand Two Hundred Fifty and Fifty Paise Only"
+        );
+        assert_eq!(
+            amount_in_words_inr(1_50_00_000),
+            "Rupees One Lakh Fifty Thousand Only"
+        );
+    }
+
+    #[test]
+    fn generates_valid_pdf_for_invoice_and_quotation() {
+        let doc = PdfDocument {
+            document_type: "quotation".to_owned(),
+            document_number: "QTN/2026/27/0001".to_owned(),
+            status: "draft".to_owned(),
+            transaction_date: "2026-12-19".to_owned(),
+            due_date: None,
+            place_of_supply: Some("27".to_owned()),
+            source_quotation_number: None,
+            seller: PdfParty {
+                name: "Apex Traders".to_owned(),
+                contact_name: None,
+                address_lines: vec!["12 MG Road".to_owned(), "Mumbai".to_owned()],
+                phone: Some("9876543210".to_owned()),
+                email: Some("billing@apextraders.in".to_owned()),
+                gstin: Some("27AAPFU0939F1ZV".to_owned()),
+            },
+            buyer: Some(PdfParty {
+                name: "Client Corp".to_owned(),
+                contact_name: Some("Himesh".to_owned()),
+                address_lines: vec![
+                    "Line 1".to_owned(),
+                    "Line 2".to_owned(),
+                    "Maharashtra - 400001".to_owned(),
+                ],
+                phone: Some("9123456789".to_owned()),
+                email: Some("client@corp.in".to_owned()),
+                gstin: None,
+            }),
+            lines: vec![PdfLine {
+                item_name: "Custom Consulting Package".to_owned(),
+                description: Some("Four-line short summary of the product deliverable.\nIncludes setup, testing, training, and post-launch support.".to_owned()),
+                hsn_sac: Some("9983".to_owned()),
+                quantity_minor: 1_000,
+                unit: "pcs".to_owned(),
+                unit_price_minor: 100_000,
+                discount_minor: 0,
+                taxable_minor: 100_000,
+                tax_rate_basis_points: 1_800,
+                cgst_minor: 9_000,
+                sgst_minor: 9_000,
+                igst_minor: 0,
+                line_total_minor: 118_000,
+            }],
+            subtotal_minor: 100_000,
+            discount_minor: 0,
+            cgst_minor: 9_000,
+            sgst_minor: 9_000,
+            igst_minor: 0,
+            tax_minor: 18_000,
+            grand_total_minor: 118_000,
+            amount_paid_minor: 0,
+            notes: Some("Valid for 15 days.".to_owned()),
+        };
+
+        let bytes = render_document_pdf(&doc);
+        assert!(bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(bytes.ends_with(b"%%EOF\n"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("QUOTATION"));
+        assert!(text.contains("Client Corp"));
+        assert!(text.contains("9983"));
+        assert!(text.contains("CGST"));
+        assert!(text.contains("SGST"));
     }
 }

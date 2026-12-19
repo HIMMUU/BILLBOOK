@@ -1,13 +1,15 @@
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { SetupRequired } from '../components/SetupRequired'
-import { api, formatMoney } from '../lib/api'
-import type { Transaction } from '../types'
+import { LOCAL_TODAY, api, downloadFile, formatMoney } from '../lib/api'
+import type { Invoice, Transaction } from '../types'
 
 export function TransactionsPage({ enabled }: { enabled: boolean }) {
+  const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
   const [documentType, setDocumentType] = useState('')
   const [paymentStatus, setPaymentStatus] = useState('')
+  const [pdfError, setPdfError] = useState('')
 
   const params = new URLSearchParams()
   if (search.trim()) params.set('q', search.trim())
@@ -21,6 +23,36 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
       api<Transaction[]>(queryString ? `/transactions?${queryString}` : '/transactions'),
     enabled,
   })
+
+  const convert = useMutation({
+    mutationFn: (quotationId: string) =>
+      api<Invoice>(`/quotations/${quotationId}/convert`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({
+          transaction_date: LOCAL_TODAY,
+          amount_paid_minor: 0,
+          payment_mode: 'cash',
+        }),
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['transactions'] })
+      queryClient.invalidateQueries({ queryKey: ['quotations'] })
+      queryClient.invalidateQueries({ queryKey: ['inventory'] })
+      queryClient.invalidateQueries({ queryKey: ['report-summary'] })
+      queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
+    },
+  })
+
+  const handleDownloadPdf = async (tx: Transaction) => {
+    setPdfError('')
+    try {
+      const safe = (tx.document_number ?? tx.id).replace(/[^A-Za-z0-9-]/g, '_')
+      await downloadFile(`/documents/${tx.id}/pdf`, `${tx.document_type}-${safe}.pdf`)
+    } catch (error) {
+      setPdfError(error instanceof Error ? error.message : 'Failed to download PDF')
+    }
+  }
 
   if (!enabled) return <SetupRequired />
   return (
@@ -40,13 +72,14 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
           <select value={documentType} onChange={(event) => setDocumentType(event.target.value)}>
             <option value="">All types</option>
             <option value="invoice">Sales invoice</option>
+            <option value="quotation">Quotation</option>
             <option value="purchase">Purchase bill</option>
             <option value="sales_return">Sales credit note</option>
             <option value="purchase_return">Purchase return</option>
           </select>
         </label>
         <label>
-          Payment status
+          Status
           <select
             value={paymentStatus}
             onChange={(event) => setPaymentStatus(event.target.value)}
@@ -58,10 +91,14 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
             <option value="overdue">Overdue</option>
             <option value="settled">Settled</option>
             <option value="returned">Returned</option>
+            <option value="draft">Draft (quotation)</option>
+            <option value="converted">Converted (quotation)</option>
           </select>
         </label>
       </div>
       {transactions.isError && <p className="error">{transactions.error.message}</p>}
+      {convert.isError && <p className="error">{convert.error.message}</p>}
+      {pdfError && <p className="error">{pdfError}</p>}
       <div className="table-wrap">
         <table>
           <thead>
@@ -69,10 +106,13 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
               <th>Document</th>
               <th>Date</th>
               <th>Party</th>
+              <th>Amount</th>
+              <th>CGST</th>
+              <th>SGST</th>
+              <th>IGST</th>
               <th>Total</th>
-              <th>Paid</th>
-              <th>Returned</th>
-              <th>Payment status</th>
+              <th>Status</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -81,19 +121,41 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
                 <td>{transaction.document_number ?? transaction.document_type}</td>
                 <td>{transaction.transaction_date}</td>
                 <td>{transaction.party_name ?? 'Walk-in'}</td>
+                <td>{formatMoney(transaction.subtotal_minor)}</td>
+                <td>{formatMoney(transaction.cgst_minor)}</td>
+                <td>{formatMoney(transaction.sgst_minor)}</td>
+                <td>{formatMoney(transaction.igst_minor)}</td>
                 <td>{formatMoney(transaction.grand_total_minor)}</td>
-                <td>{formatMoney(transaction.amount_paid_minor)}</td>
-                <td>{formatMoney(transaction.amount_returned_minor)}</td>
                 <td>
                   <span className={`status-pill status-${transaction.payment_status}`}>
                     {transaction.payment_status}
                   </span>
                 </td>
+                <td>
+                  <button
+                    className="text-button"
+                    type="button"
+                    onClick={() => handleDownloadPdf(transaction)}
+                  >
+                    PDF
+                  </button>
+                  {transaction.document_type === 'quotation' &&
+                    transaction.status !== 'converted' && (
+                      <button
+                        className="text-button"
+                        type="button"
+                        disabled={convert.isPending}
+                        onClick={() => convert.mutate(transaction.id)}
+                      >
+                        Convert
+                      </button>
+                    )}
+                </td>
               </tr>
             ))}
             {transactions.data?.length === 0 && (
               <tr>
-                <td colSpan={7}>No transactions match these filters.</td>
+                <td colSpan={10}>No transactions match these filters.</td>
               </tr>
             )}
           </tbody>

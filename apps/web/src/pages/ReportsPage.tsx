@@ -1,13 +1,31 @@
 import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { SetupRequired } from '../components/SetupRequired'
-import { LOCAL_TODAY, api, formatMoney } from '../lib/api'
+import { LOCAL_TODAY, downloadFile, api, formatMoney } from '../lib/api'
 import type { FinancialStatements, ReportSummary, TrialBalanceRow } from '../types'
+
+const MONTHS = [
+  { value: 1, label: 'January' },
+  { value: 2, label: 'February' },
+  { value: 3, label: 'March' },
+  { value: 4, label: 'April' },
+  { value: 5, label: 'May' },
+  { value: 6, label: 'June' },
+  { value: 7, label: 'July' },
+  { value: 8, label: 'August' },
+  { value: 9, label: 'September' },
+  { value: 10, label: 'October' },
+  { value: 11, label: 'November' },
+  { value: 12, label: 'December' },
+] as const
 
 export function ReportsPage({ enabled }: { enabled: boolean }) {
   const [from, setFrom] = useState(`${LOCAL_TODAY.slice(0, 7)}-01`)
   const [to, setTo] = useState(LOCAL_TODAY)
   const [asOf, setAsOf] = useState(LOCAL_TODAY)
+  const [summaryPeriod, setSummaryPeriod] = useState<'monthly' | 'yearly'>('monthly')
+  const [summaryYear, setSummaryYear] = useState(Number(LOCAL_TODAY.slice(0, 4)))
+  const [summaryMonth, setSummaryMonth] = useState(Number(LOCAL_TODAY.slice(5, 7)))
 
   const summary = useQuery({
     queryKey: ['report-summary'],
@@ -27,19 +45,26 @@ export function ReportsPage({ enabled }: { enabled: boolean }) {
       ),
     enabled: enabled && Boolean(from && to && asOf),
   })
+
   const gstExport = useMutation({
-    mutationFn: async (register: 'sales' | 'purchases') => {
-      const csv = await api<Blob>(
+    mutationFn: (register: 'sales' | 'purchases') =>
+      downloadFile(
         `/reports/gst-register.csv?register=${register}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+        `gst-${register}-register.csv`,
+      ),
+  })
+
+  const salesSummaryExport = useMutation({
+    mutationFn: () => {
+      const monthParam = summaryPeriod === 'monthly' ? `&month=${summaryMonth}` : ''
+      const filename =
+        summaryPeriod === 'monthly'
+          ? `invoice-summary-${summaryYear}-${String(summaryMonth).padStart(2, '0')}.csv`
+          : `invoice-summary-${summaryYear}.csv`
+      return downloadFile(
+        `/reports/sales-summary.csv?period=${summaryPeriod}&year=${summaryYear}${monthParam}`,
+        filename,
       )
-      const url = URL.createObjectURL(csv)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `gst-${register}-register.csv`
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      window.setTimeout(() => URL.revokeObjectURL(url), 0)
     },
   })
 
@@ -59,6 +84,63 @@ export function ReportsPage({ enabled }: { enabled: boolean }) {
       {trialBalance.isError && <p className="error">{trialBalance.error.message}</p>}
       {statements.isError && <p className="error">{statements.error.message}</p>}
       {gstExport.isError && <p className="error">{gstExport.error.message}</p>}
+      {salesSummaryExport.isError && <p className="error">{salesSummaryExport.error.message}</p>}
+
+      <section className="panel">
+        <h2>Invoice Summary (Monthly / Yearly Download)</h2>
+        <p className="muted">
+          Columns included: Sequence No, Name, Invoice Date, Invoice Number, Amount, CGST, IGST,
+          SGST, Total Amount.
+        </p>
+        <div className="form-grid">
+          <label>
+            Period
+            <select
+              value={summaryPeriod}
+              onChange={(event) =>
+                setSummaryPeriod(event.target.value === 'yearly' ? 'yearly' : 'monthly')
+              }
+            >
+              <option value="monthly">Monthly summary</option>
+              <option value="yearly">Yearly summary</option>
+            </select>
+          </label>
+          <label>
+            Year
+            <input
+              type="number"
+              min="2000"
+              max="2100"
+              value={summaryYear}
+              onChange={(event) => setSummaryYear(Number(event.target.value))}
+            />
+          </label>
+          {summaryPeriod === 'monthly' && (
+            <label>
+              Month
+              <select
+                value={summaryMonth}
+                onChange={(event) => setSummaryMonth(Number(event.target.value))}
+              >
+                {MONTHS.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+        <button
+          className="primary"
+          type="button"
+          disabled={salesSummaryExport.isPending}
+          onClick={() => salesSummaryExport.mutate()}
+        >
+          Download {summaryPeriod} summary CSV
+        </button>
+      </section>
+
       <div className="panel report-controls">
         <label>
           From
@@ -228,11 +310,8 @@ export function ReportsPage({ enabled }: { enabled: boolean }) {
           </tbody>
         </table>
       </div>
-      <h2>GST registers</h2>
-      <p>
-        These internal CSV registers show aggregate tax only; they do not split CGST, SGST, IGST,
-        or cess and are not filing-ready returns.
-      </p>
+      <h2>GST registers (line-level)</h2>
+      <p>Exports item-level sales and purchase registers with CGST, SGST, and IGST splits.</p>
       <div className="inline-form">
         <button
           disabled={gstExport.isPending || !from || !to}

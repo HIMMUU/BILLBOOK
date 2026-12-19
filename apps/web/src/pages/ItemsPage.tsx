@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { SetupRequired } from '../components/SetupRequired'
-import { api, formatMoney } from '../lib/api'
+import { GST_RATE_OPTIONS, api, formatMoney } from '../lib/api'
 import type { Item } from '../types'
 
 export function ItemsPage({ enabled }: { enabled: boolean }) {
@@ -10,6 +10,7 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
   const [search, setSearch] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
   const [itemCode, setItemCode] = useState('')
   const [hsnSac, setHsnSac] = useState('')
   const [unit, setUnit] = useState('pcs')
@@ -28,6 +29,7 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
   const resetForm = () => {
     setEditingId(null)
     setName('')
+    setDescription('')
     setItemCode('')
     setHsnSac('')
     setUnit('pcs')
@@ -41,6 +43,7 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
     mutationFn: () => {
       const payload = {
         name,
+        description: description.trim() || null,
         item_code: itemCode || null,
         barcode: null,
         hsn_sac: hsnSac || null,
@@ -70,19 +73,20 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
   const startEdit = (item: Item) => {
     setEditingId(item.id)
     setName(item.name)
+    setDescription(item.description ?? '')
     setItemCode(item.item_code ?? '')
     setHsnSac(item.hsn_sac ?? '')
     setUnit(item.unit)
     setPrice((item.sale_price_minor / 100).toFixed(2))
     setPurchasePrice((item.purchase_price_minor / 100).toFixed(2))
-    setTaxRate((item.tax_rate_basis_points / 100).toFixed(2))
+    setTaxRate((item.tax_rate_basis_points / 100).toString())
     setLowStock((item.low_stock_quantity_minor / 1000).toString())
   }
 
   if (!enabled) return <SetupRequired />
   return (
     <section className="page">
-      <h1>Items</h1>
+      <h1>Products &amp; Services</h1>
       <form
         className="panel"
         onSubmit={(event: FormEvent) => {
@@ -92,26 +96,18 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
       >
         <div className="form-grid">
           <label>
-            Item name
+            Product name
             <input
-              placeholder="Item name"
+              placeholder="Product name"
               value={name}
               onChange={(event) => setName(event.target.value)}
               required
             />
           </label>
           <label>
-            Item code
+            HSN / SAC code
             <input
-              placeholder="SKU / code (optional)"
-              value={itemCode}
-              onChange={(event) => setItemCode(event.target.value)}
-            />
-          </label>
-          <label>
-            HSN / SAC
-            <input
-              placeholder="e.g. 1006"
+              placeholder="e.g. 8471 or 9983"
               value={hsnSac}
               onChange={(event) => setHsnSac(event.target.value)}
             />
@@ -119,14 +115,14 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
           <label>
             Unit
             <input
-              placeholder="pcs, kg, box"
+              placeholder="pcs, kg, box, hrs"
               value={unit}
               onChange={(event) => setUnit(event.target.value)}
               required
             />
           </label>
           <label>
-            Sale price (₹)
+            Rate / Sale price (₹)
             <input
               placeholder="Sale price"
               type="number"
@@ -149,16 +145,41 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
             />
           </label>
           <label>
-            GST rate (%)
+            GST percentage
+            <select
+              value={GST_RATE_OPTIONS.some((o) => o.value === taxRate) ? taxRate : 'custom'}
+              onChange={(event) => {
+                if (event.target.value !== 'custom') setTaxRate(event.target.value)
+              }}
+            >
+              {GST_RATE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+              {!GST_RATE_OPTIONS.some((o) => o.value === taxRate) && (
+                <option value="custom">Custom ({taxRate}%)</option>
+              )}
+            </select>
+          </label>
+          <label>
+            Custom GST (%)
             <input
-              placeholder="GST rate %"
+              placeholder="0 for No GST"
               type="number"
               min="0"
               max="100"
               step="0.01"
               value={taxRate}
               onChange={(event) => setTaxRate(event.target.value)}
-              required
+            />
+          </label>
+          <label>
+            Item code (optional)
+            <input
+              placeholder="SKU / code"
+              value={itemCode}
+              onChange={(event) => setItemCode(event.target.value)}
             />
           </label>
           <label>
@@ -170,13 +191,21 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
               step="0.001"
               value={lowStock}
               onChange={(event) => setLowStock(event.target.value)}
-              required
             />
           </label>
         </div>
+        <label className="full-width-field">
+          Product detail (4–5 line short summary shown on Invoice &amp; Quotation PDF)
+          <textarea
+            rows={4}
+            placeholder="Write a 4–5 line summary covering key specifications, scope, warranty, or delivery details..."
+            value={description}
+            onChange={(event) => setDescription(event.target.value)}
+          />
+        </label>
         <div className="inline-actions">
           <button className="primary" disabled={save.isPending}>
-            {editingId ? 'Save item' : 'Add item'}
+            {editingId ? 'Save product' : 'Add product'}
           </button>
           {editingId && (
             <button className="text-button" type="button" onClick={resetForm}>
@@ -189,7 +218,7 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
       <div className="panel">
         <input
           aria-label="Search items"
-          placeholder="Search items by name, code, barcode, or HSN"
+          placeholder="Search products by name, details, code, barcode, or HSN"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
         />
@@ -198,11 +227,10 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
         <table>
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Code</th>
-              <th>HSN</th>
+              <th>Product &amp; Detail</th>
+              <th>HSN/SAC</th>
               <th>Unit</th>
-              <th>Sale price</th>
+              <th>Price</th>
               <th>GST</th>
               <th></th>
             </tr>
@@ -210,12 +238,18 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
           <tbody>
             {items.data?.map((item) => (
               <tr key={item.id}>
-                <td>{item.name}</td>
-                <td>{item.item_code ?? '-'}</td>
+                <td>
+                  <strong>{item.name}</strong>
+                  {item.description && <div className="item-summary">{item.description}</div>}
+                </td>
                 <td>{item.hsn_sac ?? '-'}</td>
                 <td>{item.unit}</td>
                 <td>{formatMoney(item.sale_price_minor)}</td>
-                <td>{(item.tax_rate_basis_points / 100).toFixed(2)}%</td>
+                <td>
+                  {item.tax_rate_basis_points === 0
+                    ? 'No GST'
+                    : `${(item.tax_rate_basis_points / 100).toFixed(2)}%`}
+                </td>
                 <td>
                   <button className="text-button" type="button" onClick={() => startEdit(item)}>
                     Edit

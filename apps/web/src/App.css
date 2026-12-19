@@ -175,13 +175,92 @@ label {
 }
 
 input,
-select {
+select,
+textarea {
   min-height: 42px;
   box-sizing: border-box;
   border: 1px solid #d1d5db;
   border-radius: 8px;
   padding: 8px 10px;
   font: inherit;
+}
+
+textarea {
+  resize: vertical;
+  width: 100%;
+}
+
+.full-width-field {
+  margin-bottom: 16px;
+}
+
+.muted {
+  color: #6b7280;
+  font-size: 13px;
+}
+
+.item-summary {
+  color: #4b5563;
+  font-size: 12px;
+  margin-top: 4px;
+  white-space: pre-line;
+  max-width: 320px;
+}
+
+.addr-cell {
+  max-width: 220px;
+  font-size: 13px;
+}
+
+.selected-party-card {
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  font-size: 14px;
+}
+
+.doc-line-card {
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  padding: 14px;
+  background: #fcfcfd;
+}
+
+.doc-line-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.line-total-box {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding-bottom: 8px;
+}
+
+.totals-summary {
+  display: grid;
+  gap: 6px;
+  justify-content: end;
+  text-align: right;
+  margin: 16px 0;
+  font-size: 14px;
+}
+
+.grand-total-row {
+  font-size: 18px;
+  color: #166534;
+  border-top: 1px solid #e5e7eb;
+  padding-top: 6px;
+}
+
+.success-card {
+  border-color: #86efac;
+  background: #f0fdf4;
 }
 
 .status-pill {

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     auth::verified_business_member,
     error::{ApiError, AppState, bad_request, database_error, service_unavailable},
-    helpers::csv_escape,
+    helpers::{csv_escape, format_minor_decimal},
 };
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -83,6 +83,27 @@ pub struct GstRegisterParams {
     pub to: chrono::NaiveDate,
 }
 
+#[derive(Deserialize)]
+pub struct SalesSummaryParams {
+    /// "monthly" or "yearly"
+    pub period: String,
+    pub year: i32,
+    #[serde(default)]
+    pub month: Option<u32>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SalesSummaryRow {
+    party_name: Option<String>,
+    transaction_date: chrono::NaiveDate,
+    document_number: String,
+    subtotal_minor: i64,
+    cgst_minor: i64,
+    sgst_minor: i64,
+    igst_minor: i64,
+    grand_total_minor: i64,
+}
+
 #[derive(sqlx::FromRow)]
 struct GstRegisterRow {
     document_type: String,
@@ -97,6 +118,9 @@ struct GstRegisterRow {
     unit: String,
     tax_rate_basis_points: i32,
     taxable_minor: i64,
+    cgst_minor: i64,
+    sgst_minor: i64,
+    igst_minor: i64,
     tax_minor: i64,
     total_minor: i64,
 }
@@ -435,13 +459,166 @@ pub async fn financial_statements(
 
 #[utoipa::path(
     get,
+    path = "/api/v1/reports/sales-summary.csv",
+    params(
+        ("period" = String, Query, description = "monthly or yearly"),
+        ("year" = i32, Query, description = "Calendar year, e.g. 2026"),
+        ("month" = Option<u32>, Query, description = "Month (1-12) when period=monthly")
+    ),
+    responses((status = 200, description = "Monthly or yearly invoice summary CSV"))
+)]
+pub async fn sales_summary_csv(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<SalesSummaryParams>,
+) -> Result<Response, ApiError> {
+    let db = state.db.as_ref().ok_or_else(service_unavailable)?;
+    let member = verified_business_member(db, &headers).await?;
+
+    if !(2000..=2100).contains(&params.year) {
+        return Err(bad_request("Year must be between 2000 and 2100"));
+    }
+
+    let (from, to, filename) = match params.period.as_str() {
+        "monthly" => {
+            let month = params
+                .month
+                .ok_or_else(|| bad_request("Month (1-12) is required for monthly summary"))?;
+            if !(1..=12).contains(&month) {
+                return Err(bad_request("Month must be between 1 and 12"));
+            }
+            let start = chrono::NaiveDate::from_ymd_opt(params.year, month, 1)
+                .ok_or_else(|| bad_request("Invalid year/month"))?;
+            let (next_year, next_month) = if month == 12 {
+                (params.year + 1, 1)
+            } else {
+                (params.year, month + 1)
+            };
+            let end = chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1)
+                .and_then(|d| d.pred_opt())
+                .ok_or_else(|| bad_request("Invalid date range"))?;
+            (
+                start,
+                end,
+                format!("invoice-summary-{}-{month:02}.csv", params.year),
+            )
+        }
+        "yearly" => {
+            let start = chrono::NaiveDate::from_ymd_opt(params.year, 1, 1)
+                .ok_or_else(|| bad_request("Invalid year"))?;
+            let end = chrono::NaiveDate::from_ymd_opt(params.year, 12, 31)
+                .ok_or_else(|| bad_request("Invalid year"))?;
+            (start, end, format!("invoice-summary-{}.csv", params.year))
+        }
+        _ => {
+            return Err(bad_request("Period must be 'monthly' or 'yearly'"));
+        }
+    };
+
+    let rows = sqlx::query_as::<_, SalesSummaryRow>(
+        r#"SELECT p.name AS party_name,
+                  t.transaction_date,
+                  COALESCE(t.document_number, t.id::TEXT) AS document_number,
+                  t.subtotal_minor,
+                  t.cgst_minor,
+                  t.sgst_minor,
+                  t.igst_minor,
+                  t.grand_total_minor
+           FROM transactions AS t
+           LEFT JOIN parties AS p
+               ON p.id = t.party_id AND p.business_id = t.business_id
+           WHERE t.business_id = $1
+             AND t.document_type = 'invoice'
+             AND t.status = 'finalized'
+             AND t.transaction_date BETWEEN $2 AND $3
+           ORDER BY t.transaction_date ASC, t.document_number ASC"#,
+    )
+    .bind(member.business_id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+
+    let mut csv = String::from(
+        "Sequence No,Name,Invoice Date,Invoice Number,Amount,CGST,IGST,SGST,Total Amount\n",
+    );
+    let mut sum_amt = 0_i64;
+    let mut sum_cgst = 0_i64;
+    let mut sum_igst = 0_i64;
+    let mut sum_sgst = 0_i64;
+    let mut sum_total = 0_i64;
+
+    for (idx, row) in rows.iter().enumerate() {
+        sum_amt += row.subtotal_minor;
+        sum_cgst += row.cgst_minor;
+        sum_igst += row.igst_minor;
+        sum_sgst += row.sgst_minor;
+        sum_total += row.grand_total_minor;
+
+        let values = [
+            (idx + 1).to_string(),
+            row.party_name.clone().unwrap_or_else(|| "Walk-in Customer".to_owned()),
+            row.transaction_date.to_string(),
+            row.document_number.clone(),
+            format_minor_decimal(row.subtotal_minor),
+            format_minor_decimal(row.cgst_minor),
+            format_minor_decimal(row.igst_minor),
+            format_minor_decimal(row.sgst_minor),
+            format_minor_decimal(row.grand_total_minor),
+        ];
+        csv.push_str(
+            &values
+                .iter()
+                .map(|v| csv_escape(v))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        csv.push('\n');
+    }
+
+    if !rows.is_empty() {
+        let totals = [
+            String::new(),
+            "TOTAL".to_owned(),
+            String::new(),
+            format!("{} invoice(s)", rows.len()),
+            format_minor_decimal(sum_amt),
+            format_minor_decimal(sum_cgst),
+            format_minor_decimal(sum_igst),
+            format_minor_decimal(sum_sgst),
+            format_minor_decimal(sum_total),
+        ];
+        csv.push_str(
+            &totals
+                .iter()
+                .map(|v| csv_escape(v))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        csv.push('\n');
+    }
+
+    let mut response = csv.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        response.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    Ok(response)
+}
+
+#[utoipa::path(
+    get,
     path = "/api/v1/reports/gst-register.csv",
     params(
         ("register" = String, Query, description = "sales or purchases"),
         ("from" = chrono::NaiveDate, Query, description = "Start date inclusive"),
         ("to" = chrono::NaiveDate, Query, description = "End date inclusive")
     ),
-    responses((status = 200, description = "Internal GST register CSV"))
+    responses((status = 200, description = "GST register CSV with CGST/SGST/IGST split"))
 )]
 pub async fn gst_register_csv(
     State(state): State<Arc<AppState>>,
@@ -462,60 +639,74 @@ pub async fn gst_register_csv(
                SELECT 'invoice'::TEXT AS document_type, t.transaction_date,
                       COALESCE(t.document_number, t.id::TEXT) AS document_number,
                       p.name AS party_name, p.gstin AS party_gstin,
-                      t.place_of_supply, i.hsn_sac, i.name AS item_name,
+                      t.place_of_supply,
+                      COALESCE(tl.hsn_sac, i.hsn_sac) AS hsn_sac,
+                      COALESCE(tl.item_name, i.name, 'Custom Item') AS item_name,
                       tl.quantity_minor, tl.unit, tl.tax_rate_basis_points,
                       (tl.line_total_minor - tl.tax_minor)::BIGINT AS taxable_minor,
+                      tl.cgst_minor, tl.sgst_minor, tl.igst_minor,
                       tl.tax_minor, tl.line_total_minor AS total_minor
                FROM transactions AS t
                JOIN transaction_lines AS tl ON tl.transaction_id = t.id
-               JOIN items AS i ON i.id = tl.item_id
+               LEFT JOIN items AS i ON i.id = tl.item_id
                LEFT JOIN parties AS p ON p.id = t.party_id
                WHERE t.business_id = $1 AND t.document_type = 'invoice'
                  AND t.status = 'finalized'
                UNION ALL
                SELECT 'sales_return'::TEXT, t.transaction_date,
                       COALESCE(t.document_number, t.id::TEXT),
-                      p.name, p.gstin, t.place_of_supply, i.hsn_sac, i.name,
+                      p.name, p.gstin, t.place_of_supply,
+                      COALESCE(tl.hsn_sac, i.hsn_sac),
+                      COALESCE(tl.item_name, i.name, 'Item'),
                       -srl.quantity_minor, tl.unit, tl.tax_rate_basis_points,
-                      -srl.subtotal_minor, -srl.tax_minor, -srl.total_minor
+                      -srl.subtotal_minor,
+                      -srl.cgst_minor, -srl.sgst_minor, -srl.igst_minor,
+                      -srl.tax_minor, -srl.total_minor
                FROM transactions AS t
                JOIN sales_returns AS sr ON sr.return_transaction_id = t.id
                JOIN sales_return_lines AS srl ON srl.sales_return_id = sr.id
                JOIN transaction_lines AS tl ON tl.id = srl.source_line_id
-               JOIN items AS i ON i.id = srl.item_id
+               LEFT JOIN items AS i ON i.id = srl.item_id
                LEFT JOIN parties AS p ON p.id = t.party_id
                WHERE t.business_id = $1 AND t.status = 'finalized'
                UNION ALL
                SELECT 'purchase'::TEXT, t.transaction_date,
                       COALESCE(t.document_number, t.id::TEXT),
-                      p.name, p.gstin, t.place_of_supply, i.hsn_sac, i.name,
+                      p.name, p.gstin, t.place_of_supply,
+                      COALESCE(tl.hsn_sac, i.hsn_sac),
+                      COALESCE(tl.item_name, i.name, 'Item'),
                       tl.quantity_minor, tl.unit, tl.tax_rate_basis_points,
                       (tl.line_total_minor - tl.tax_minor)::BIGINT,
+                      tl.cgst_minor, tl.sgst_minor, tl.igst_minor,
                       tl.tax_minor, tl.line_total_minor
                FROM transactions AS t
                JOIN transaction_lines AS tl ON tl.transaction_id = t.id
-               JOIN items AS i ON i.id = tl.item_id
+               LEFT JOIN items AS i ON i.id = tl.item_id
                LEFT JOIN parties AS p ON p.id = t.party_id
                WHERE t.business_id = $1 AND t.document_type = 'purchase'
                  AND t.status = 'finalized'
                UNION ALL
                SELECT 'purchase_return'::TEXT, t.transaction_date,
                       COALESCE(t.document_number, t.id::TEXT),
-                      p.name, p.gstin, t.place_of_supply, i.hsn_sac, i.name,
+                      p.name, p.gstin, t.place_of_supply,
+                      COALESCE(tl.hsn_sac, i.hsn_sac),
+                      COALESCE(tl.item_name, i.name, 'Item'),
                       -prl.quantity_minor, tl.unit, tl.tax_rate_basis_points,
-                      -prl.subtotal_minor, -prl.tax_minor, -prl.total_minor
+                      -prl.subtotal_minor,
+                      -prl.cgst_minor, -prl.sgst_minor, -prl.igst_minor,
+                      -prl.tax_minor, -prl.total_minor
                FROM transactions AS t
                JOIN purchase_returns AS pr ON pr.return_transaction_id = t.id
                JOIN purchase_return_lines AS prl ON prl.purchase_return_id = pr.id
                JOIN transaction_lines AS tl ON tl.id = prl.source_line_id
-               JOIN items AS i ON i.id = prl.item_id
+               LEFT JOIN items AS i ON i.id = prl.item_id
                LEFT JOIN parties AS p ON p.id = t.party_id
                WHERE t.business_id = $1 AND t.status = 'finalized'
            )
            SELECT document_type, transaction_date, document_number,
                   party_name, party_gstin, place_of_supply, hsn_sac, item_name,
                   quantity_minor, unit, tax_rate_basis_points, taxable_minor,
-                  tax_minor, total_minor
+                  cgst_minor, sgst_minor, igst_minor, tax_minor, total_minor
            FROM register_lines
            WHERE (($2 AND document_type IN ('invoice', 'sales_return'))
                OR (NOT $2 AND document_type IN ('purchase', 'purchase_return')))
@@ -531,7 +722,7 @@ pub async fn gst_register_csv(
     .map_err(database_error)?;
 
     let mut csv = String::from(
-        "document_type,date,document_number,party_name,party_gstin,place_of_supply,hsn_sac,item_name,quantity_minor,unit,tax_rate_basis_points,taxable_minor,aggregate_tax_minor_not_split_by_component,total_minor\n",
+        "document_type,date,document_number,party_name,party_gstin,place_of_supply,hsn_sac,item_name,quantity_minor,unit,tax_rate_basis_points,taxable_amount,cgst,sgst,igst,total_tax,total_amount\n",
     );
     for row in rows {
         let values = [
@@ -546,9 +737,12 @@ pub async fn gst_register_csv(
             row.quantity_minor.to_string(),
             row.unit,
             row.tax_rate_basis_points.to_string(),
-            row.taxable_minor.to_string(),
-            row.tax_minor.to_string(),
-            row.total_minor.to_string(),
+            format_minor_decimal(row.taxable_minor),
+            format_minor_decimal(row.cgst_minor),
+            format_minor_decimal(row.sgst_minor),
+            format_minor_decimal(row.igst_minor),
+            format_minor_decimal(row.tax_minor),
+            format_minor_decimal(row.total_minor),
         ];
         csv.push_str(
             &values

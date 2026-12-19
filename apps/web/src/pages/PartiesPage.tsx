@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { SetupRequired } from '../components/SetupRequired'
-import { api, formatMoney } from '../lib/api'
+import { INDIAN_STATES, api, formatMoney } from '../lib/api'
 import type { Party, PartyLedgerEntry } from '../types'
 
 export function PartiesPage({ enabled }: { enabled: boolean }) {
@@ -10,9 +10,15 @@ export function PartiesPage({ enabled }: { enabled: boolean }) {
   const [search, setSearch] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [name, setName] = useState('')
+  const [contactName, setContactName] = useState('')
   const [phone, setPhone] = useState('')
+  const [email, setEmail] = useState('')
   const [gstin, setGstin] = useState('')
   const [partyType, setPartyType] = useState('customer')
+  const [line1, setLine1] = useState('')
+  const [line2, setLine2] = useState('')
+  const [stateCode, setStateCode] = useState('')
+  const [pincode, setPincode] = useState('')
   const [statementParty, setStatementParty] = useState<Party | null>(null)
 
   const parties = useQuery({
@@ -22,14 +28,40 @@ export function PartiesPage({ enabled }: { enabled: boolean }) {
     enabled,
   })
 
+  const resetForm = () => {
+    setEditingId(null)
+    setName('')
+    setContactName('')
+    setPhone('')
+    setEmail('')
+    setGstin('')
+    setPartyType('customer')
+    setLine1('')
+    setLine2('')
+    setStateCode('')
+    setPincode('')
+  }
+
   const save = useMutation({
     mutationFn: () => {
+      const selectedState = INDIAN_STATES.find((s) => s.code === stateCode)
+      const hasAddress = Boolean(line1.trim() || line2.trim() || stateCode || pincode.trim())
       const payload = {
         name,
+        contact_name: contactName || null,
         phone: phone || null,
-        email: null,
+        email: email || null,
         gstin: gstin || null,
         party_type: partyType,
+        billing_address: hasAddress
+          ? {
+              line1: line1.trim(),
+              line2: line2.trim() || null,
+              state: selectedState?.name ?? '',
+              state_code: selectedState?.code ?? null,
+              pincode: pincode.trim(),
+            }
+          : null,
       }
       return editingId
         ? api<Party>(`/parties/${editingId}`, {
@@ -42,11 +74,7 @@ export function PartiesPage({ enabled }: { enabled: boolean }) {
           })
     },
     onSuccess: () => {
-      setEditingId(null)
-      setName('')
-      setPhone('')
-      setGstin('')
-      setPartyType('customer')
+      resetForm()
       queryClient.invalidateQueries({ queryKey: ['parties'] })
     },
   })
@@ -54,73 +82,133 @@ export function PartiesPage({ enabled }: { enabled: boolean }) {
   const startEdit = (party: Party) => {
     setEditingId(party.id)
     setName(party.name)
+    setContactName(party.contact_name ?? '')
     setPhone(party.phone ?? '')
+    setEmail(party.email ?? '')
     setGstin(party.gstin ?? '')
     setPartyType(party.party_type)
-  }
-
-  const cancelEdit = () => {
-    setEditingId(null)
-    setName('')
-    setPhone('')
-    setGstin('')
-    setPartyType('customer')
+    setLine1(party.billing_address?.line1 ?? '')
+    setLine2(party.billing_address?.line2 ?? '')
+    setStateCode(party.billing_address?.state_code ?? '')
+    setPincode(party.billing_address?.pincode ?? '')
   }
 
   if (!enabled) return <SetupRequired />
   return (
     <section className="page">
-      <h1>Parties</h1>
+      <h1>Customers &amp; Parties</h1>
       <form
-        className="panel inline-form party-form"
+        className="panel"
         onSubmit={(event: FormEvent) => {
           event.preventDefault()
           save.mutate()
         }}
       >
-        <input
-          aria-label="Party name"
-          placeholder="Customer or supplier name"
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-          required
-        />
-        <input
-          aria-label="Phone"
-          placeholder="Phone"
-          value={phone}
-          onChange={(event) => setPhone(event.target.value)}
-        />
-        <input
-          aria-label="GSTIN"
-          placeholder="GSTIN (optional)"
-          maxLength={15}
-          value={gstin}
-          onChange={(event) => setGstin(event.target.value.toUpperCase())}
-        />
-        <select
-          aria-label="Party type"
-          value={partyType}
-          onChange={(event) => setPartyType(event.target.value)}
-        >
-          <option value="customer">Customer</option>
-          <option value="supplier">Supplier</option>
-          <option value="both">Both</option>
-        </select>
-        <button className="primary" disabled={save.isPending}>
-          {editingId ? 'Save party' : 'Add party'}
-        </button>
-        {editingId && (
-          <button className="text-button" type="button" onClick={cancelEdit}>
-            Cancel
+        <div className="form-grid">
+          <label>
+            Client name
+            <input
+              placeholder="Company or customer name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              required
+            />
+          </label>
+          <label>
+            Contact name
+            <input
+              placeholder="Contact person name"
+              value={contactName}
+              onChange={(event) => setContactName(event.target.value)}
+            />
+          </label>
+          <label>
+            Phone number
+            <input
+              placeholder="Phone number"
+              value={phone}
+              onChange={(event) => setPhone(event.target.value)}
+            />
+          </label>
+          <label>
+            Email
+            <input
+              type="email"
+              placeholder="Email address"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+            />
+          </label>
+          <label>
+            GST number (optional)
+            <input
+              placeholder="15-char GSTIN"
+              maxLength={15}
+              value={gstin}
+              onChange={(event) => setGstin(event.target.value.toUpperCase())}
+            />
+          </label>
+          <label>
+            Party type
+            <select value={partyType} onChange={(event) => setPartyType(event.target.value)}>
+              <option value="customer">Customer</option>
+              <option value="supplier">Supplier</option>
+              <option value="both">Both</option>
+            </select>
+          </label>
+          <label>
+            Address line 1
+            <input
+              placeholder="Building / street address"
+              value={line1}
+              onChange={(event) => setLine1(event.target.value)}
+            />
+          </label>
+          <label>
+            Address line 2
+            <input
+              placeholder="Area / landmark (optional)"
+              value={line2}
+              onChange={(event) => setLine2(event.target.value)}
+            />
+          </label>
+          <label>
+            State
+            <select value={stateCode} onChange={(event) => setStateCode(event.target.value)}>
+              <option value="">Select state</option>
+              {INDIAN_STATES.map((state) => (
+                <option key={state.code} value={state.code}>
+                  {state.name} ({state.code})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            PIN code
+            <input
+              placeholder="6-digit PIN code"
+              maxLength={6}
+              value={pincode}
+              onChange={(event) => setPincode(event.target.value)}
+            />
+          </label>
+        </div>
+        <div className="inline-actions">
+          <button className="primary" disabled={save.isPending}>
+            {editingId ? 'Save party' : 'Add party'}
           </button>
-        )}
+          {editingId && (
+            <button className="text-button" type="button" onClick={resetForm}>
+              Cancel
+            </button>
+          )}
+        </div>
       </form>
       {save.isError && <p className="error">{save.error.message}</p>}
       <div className="panel">
         <input
           aria-label="Search parties"
-          placeholder="Search parties by name, phone, or GSTIN"
+          placeholder="Search by client name, contact name, phone, email, or GSTIN"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
         />
@@ -129,34 +217,47 @@ export function PartiesPage({ enabled }: { enabled: boolean }) {
         <table>
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Phone</th>
+              <th>Client name</th>
+              <th>Contact</th>
+              <th>Phone / Email</th>
+              <th>Address</th>
               <th>GSTIN</th>
               <th>Type</th>
               <th></th>
             </tr>
           </thead>
           <tbody>
-            {parties.data?.map((party) => (
-              <tr key={party.id}>
-                <td>{party.name}</td>
-                <td>{party.phone ?? '-'}</td>
-                <td>{party.gstin ?? '-'}</td>
-                <td>{party.party_type}</td>
-                <td>
-                  <button className="text-button" type="button" onClick={() => startEdit(party)}>
-                    Edit
-                  </button>
-                  <button
-                    className="text-button"
-                    type="button"
-                    onClick={() => setStatementParty(party)}
-                  >
-                    Statement
-                  </button>
-                </td>
-              </tr>
-            ))}
+            {parties.data?.map((party) => {
+              const addr = party.billing_address
+              const addrSummary = addr
+                ? [addr.line1, addr.line2, addr.state, addr.pincode].filter(Boolean).join(', ')
+                : '-'
+              return (
+                <tr key={party.id}>
+                  <td>{party.name}</td>
+                  <td>{party.contact_name ?? '-'}</td>
+                  <td>
+                    <div>{party.phone ?? '-'}</div>
+                    {party.email && <small className="muted">{party.email}</small>}
+                  </td>
+                  <td className="addr-cell">{addrSummary || '-'}</td>
+                  <td>{party.gstin ?? '-'}</td>
+                  <td>{party.party_type}</td>
+                  <td>
+                    <button className="text-button" type="button" onClick={() => startEdit(party)}>
+                      Edit
+                    </button>
+                    <button
+                      className="text-button"
+                      type="button"
+                      onClick={() => setStatementParty(party)}
+                    >
+                      Statement
+                    </button>
+                  </td>
+                </tr>
+              )
+            })}
           </tbody>
         </table>
       </div>

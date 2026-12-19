@@ -13,6 +13,54 @@ export const PAYMENT_MODES = [
   { value: 'cheque', label: 'Cheque' },
 ] as const
 
+export const GST_RATE_OPTIONS = [
+  { value: '0', label: 'No GST (0%)' },
+  { value: '5', label: '5%' },
+  { value: '12', label: '12%' },
+  { value: '18', label: '18%' },
+  { value: '28', label: '28%' },
+] as const
+
+export const INDIAN_STATES = [
+  { code: '01', name: 'Jammu and Kashmir' },
+  { code: '02', name: 'Himachal Pradesh' },
+  { code: '03', name: 'Punjab' },
+  { code: '04', name: 'Chandigarh' },
+  { code: '05', name: 'Uttarakhand' },
+  { code: '06', name: 'Haryana' },
+  { code: '07', name: 'Delhi' },
+  { code: '08', name: 'Rajasthan' },
+  { code: '09', name: 'Uttar Pradesh' },
+  { code: '10', name: 'Bihar' },
+  { code: '11', name: 'Sikkim' },
+  { code: '12', name: 'Arunachal Pradesh' },
+  { code: '13', name: 'Nagaland' },
+  { code: '14', name: 'Manipur' },
+  { code: '15', name: 'Mizoram' },
+  { code: '16', name: 'Tripura' },
+  { code: '17', name: 'Meghalaya' },
+  { code: '18', name: 'Assam' },
+  { code: '19', name: 'West Bengal' },
+  { code: '20', name: 'Jharkhand' },
+  { code: '21', name: 'Odisha' },
+  { code: '22', name: 'Chhattisgarh' },
+  { code: '23', name: 'Madhya Pradesh' },
+  { code: '24', name: 'Gujarat' },
+  { code: '26', name: 'Dadra and Nagar Haveli and Daman and Diu' },
+  { code: '27', name: 'Maharashtra' },
+  { code: '29', name: 'Karnataka' },
+  { code: '30', name: 'Goa' },
+  { code: '31', name: 'Lakshadweep' },
+  { code: '32', name: 'Kerala' },
+  { code: '33', name: 'Tamil Nadu' },
+  { code: '34', name: 'Puducherry' },
+  { code: '35', name: 'Andaman and Nicobar Islands' },
+  { code: '36', name: 'Telangana' },
+  { code: '37', name: 'Andhra Pradesh' },
+  { code: '38', name: 'Ladakh' },
+  { code: '97', name: 'Other Territory' },
+] as const
+
 export class SessionExpiredError extends Error {}
 
 let refreshInFlight: Promise<string> | null = null
@@ -51,7 +99,9 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${API_URL}${path}`
   const request = (accessToken: string | null) => {
     const headers = new Headers(init?.headers)
-    headers.set('Content-Type', 'application/json')
+    if (!headers.has('Content-Type') && init?.body) {
+      headers.set('Content-Type', 'application/json')
+    }
     const businessId = localStorage.getItem('billbook-business-id')
     if (businessId) headers.set('X-Business-ID', businessId)
     if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
@@ -80,10 +130,23 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     const body = await response.json().catch(() => ({ error: 'Request failed' }))
     throw new Error(body.error ?? 'Request failed')
   }
-  if (response.headers.get('content-type')?.includes('text/csv')) {
+  const contentType = response.headers.get('content-type') ?? ''
+  if (contentType.includes('text/csv') || contentType.includes('application/pdf')) {
     return (await response.blob()) as T
   }
   return response.json()
+}
+
+export async function downloadFile(path: string, filename: string) {
+  const blob = await api<Blob>(path)
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
 export function formatMoney(minor: number) {

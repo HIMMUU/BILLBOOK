@@ -23,20 +23,21 @@ BILLBOOK/
 └── apps/
     ├── api/                    # Rust backend (Axum + SQLx + utoipa)
     │   ├── Cargo.toml
-    │   ├── migrations/         # 12 SQL migrations (20261217000001..20261217000012)
+    │   ├── migrations/         # 13 SQL migrations (20261217000001..20261219000013)
     │   └── src/
     │       ├── main.rs         # Router, OpenAPI (ApiDoc), startup, unit tests
     │       ├── error.rs        # AppState, ApiError helpers
-    │       ├── helpers.rs      # Tax/return math, GSTIN/PAN validation, idempotency, number_series, journal & audit_log helpers
+    │       ├── helpers.rs      # Tax/return/GST-split math, GSTIN/PAN/PIN validation, amount-in-words, idempotency, number_series, journal & audit_log helpers
+    │       ├── pdf.rs          # Zero-dependency pure-Rust A4 PDF 1.4 generator for invoices & quotations
     │       ├── auth.rs         # signup, login, refresh, logout, JWT & RBAC guards
-    │       ├── businesses.rs   # list_businesses, create_business
-    │       ├── parties.rs      # create/update/list parties + party_ledger
-    │       ├── items.rs        # create/update/list items, inventory, accounts
-    │       ├── sales.rs        # finalize_invoice, sales returns, list_transactions
-    │       ├── purchases.rs    # finalize_purchase, purchase returns
+    │       ├── businesses.rs   # list/create/update businesses (with phone, email, address)
+    │       ├── parties.rs      # create/update/list parties (contact_name, billing_address) + party_ledger
+    │       ├── items.rs        # create/update/list items (description, hsn_sac, GST %), inventory, accounts
+    │       ├── sales.rs        # quotations, convert-to-invoice, finalize_invoice, document detail/PDF, sales returns, list_transactions
+    │       ├── purchases.rs    # finalize_purchase, purchase returns (with CGST/SGST/IGST)
     │       ├── payments.rs     # create_payment, list_payments
     │       ├── expenses.rs     # create_expense, list_expenses
-    │       └── reports.rs      # report_summary, trial_balance, financial_statements, gst_register_csv
+    │       └── reports.rs      # report_summary, trial_balance, financial_statements, sales-summary.csv (monthly/yearly), gst-register.csv
     └── web/                    # React + Vite + PWA frontend
         ├── package.json
         ├── vite.config.ts      # Vite + VitePWA (static precache only)
@@ -138,6 +139,6 @@ pnpm dev:web
 
 1. **No Live DB Integration Tests Yet:** Unit tests cover math, GSTIN/PAN validation, FY calculation, and payment routing, but automated tests against a real PostgreSQL instance (concurrency, RBAC matrix, trial balance reconciliation) are still needed.
 2. **COGS Snapshot Limitation:** Sales record `unit_cost_minor` from `items.purchase_price_minor` at sale time (snapshot, not weighted-average or FIFO). `FinancialStatements` surfaces `uncosted_invoice_count` warnings.
-3. **GST Aggregate Limitation:** `tax_minor` is stored as a single aggregate number; CGST/SGST/IGST/Cess split is not implemented yet. `GET /api/v1/reports/gst-register.csv` is an internal aggregate register, not filing-ready.
-4. **Unused Schema Tables/Columns:** `tax_rules` (02), `parties.billing_address`/`shipping_address`, `items.tax_inclusive`/`opening_stock`, `stock_ledger.godown_id`/`batch_id`/`serial_number`, `transactions.round_off_minor`/`cancelled_at`, `payments.cancelled_at` exist in DB migrations but are not yet wired.
+3. **GST Component Split & Summaries:** `split_gst` in `helpers.rs` calculates exact `cgst_minor`, `sgst_minor`, and `igst_minor` from business state vs. place of supply (intra-state → CGST + SGST; inter-state → IGST; 0% → No GST). Both `GET /api/v1/reports/sales-summary.csv` (monthly/yearly) and `GET /api/v1/reports/gst-register.csv` include CGST, SGST, and IGST splits.
+4. **Unused Schema Tables/Columns:** `tax_rules` (02), `parties.shipping_address`, `items.tax_inclusive`/`opening_stock`, `stock_ledger.godown_id`/`batch_id`/`serial_number`, `transactions.round_off_minor`/`cancelled_at`, `payments.cancelled_at` exist in DB migrations but are not yet wired.
 5. **Offline Behavior:** PWA precaches static assets only; `api()` throws immediately when `!navigator.onLine`, and a banner warns users that offline changes are not queued or saved.

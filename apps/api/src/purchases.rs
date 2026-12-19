@@ -19,9 +19,9 @@ use crate::{
         AuditLogEntry, IdempotencyOutcome, calculate_invoice_line, complete_idempotency,
         extract_idempotency_key, hash_request_payload, next_document_number,
         payment_account_code, post_journal_entry, proportional_return_amount, reserve_idempotency,
-        validate_payment_mode, write_audit_log,
+        split_gst, validate_payment_mode, write_audit_log,
     },
-    sales::{Invoice, InvoiceLineCreate},
+    sales::{Invoice, InvoiceLineCreate, resolve_business_state},
 };
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -66,6 +66,12 @@ pub struct PurchaseReturnableLine {
     pub returned_subtotal_minor: i64,
     pub source_tax_minor: i64,
     pub returned_tax_minor: i64,
+    pub source_cgst_minor: i64,
+    pub returned_cgst_minor: i64,
+    pub source_sgst_minor: i64,
+    pub returned_sgst_minor: i64,
+    pub source_igst_minor: i64,
+    pub returned_igst_minor: i64,
     pub source_total_minor: i64,
     pub returned_total_minor: i64,
 }
@@ -88,6 +94,12 @@ const PURCHASE_RETURNABLE_LINES_QUERY: &str = r#"
         COALESCE(SUM(prl.subtotal_minor), 0)::BIGINT AS returned_subtotal_minor,
         tl.tax_minor AS source_tax_minor,
         COALESCE(SUM(prl.tax_minor), 0)::BIGINT AS returned_tax_minor,
+        tl.cgst_minor AS source_cgst_minor,
+        COALESCE(SUM(prl.cgst_minor), 0)::BIGINT AS returned_cgst_minor,
+        tl.sgst_minor AS source_sgst_minor,
+        COALESCE(SUM(prl.sgst_minor), 0)::BIGINT AS returned_sgst_minor,
+        tl.igst_minor AS source_igst_minor,
+        COALESCE(SUM(prl.igst_minor), 0)::BIGINT AS returned_igst_minor,
         tl.line_total_minor AS source_total_minor,
         COALESCE(SUM(prl.total_minor), 0)::BIGINT AS returned_total_minor
     FROM transactions AS t
@@ -100,7 +112,8 @@ const PURCHASE_RETURNABLE_LINES_QUERY: &str = r#"
       AND t.document_type = 'purchase' AND t.status = 'finalized'
     GROUP BY tl.id, tl.item_id, i.name, tl.quantity_minor, tl.unit,
         tl.unit_price_minor, tl.tax_rate_basis_points, tl.discount_minor,
-        tl.line_total_minor, tl.tax_minor, tl.sort_order
+        tl.line_total_minor, tl.tax_minor, tl.cgst_minor, tl.sgst_minor,
+        tl.igst_minor, tl.sort_order
     ORDER BY tl.sort_order, tl.id
 "#;
 
@@ -169,23 +182,32 @@ pub async fn finalize_purchase(
     )
     .await?;
 
+    let business_state = resolve_business_state(&mut tx, member.business_id).await?;
     let mut subtotal_minor = 0_i64;
     let mut tax_minor = 0_i64;
+    let mut cgst_minor = 0_i64;
+    let mut sgst_minor = 0_i64;
+    let mut igst_minor = 0_i64;
     let mut discount_total_minor = 0_i64;
     let mut line_values = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
-        let item = sqlx::query_as::<_, (String, i64, i32)>(
-            r#"SELECT unit, purchase_price_minor, tax_rate_basis_points
+        let item_id = line
+            .item_id
+            .ok_or_else(|| bad_request("Purchase lines require a catalog item"))?;
+        let item = sqlx::query_as::<_, (String, Option<String>, Option<String>, String, i64, i32)>(
+            r#"SELECT name, description, hsn_sac, unit, purchase_price_minor, tax_rate_basis_points
                FROM items
                WHERE id = $1 AND business_id = $2 AND deleted_at IS NULL"#,
         )
-        .bind(line.item_id)
+        .bind(item_id)
         .bind(member.business_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(database_error)?
         .ok_or_else(|| not_found("Item not found"))?;
-        let (unit, unit_price_minor, tax_rate_basis_points) = item;
+        let (item_name, description, hsn_sac, unit, default_price, default_tax) = item;
+        let unit_price_minor = line.unit_price_minor.unwrap_or(default_price);
+        let tax_rate_basis_points = line.tax_rate_basis_points.unwrap_or(default_tax);
         let (net, line_tax, line_total) = calculate_invoice_line(
             line.quantity_minor,
             unit_price_minor,
@@ -193,6 +215,11 @@ pub async fn finalize_purchase(
             tax_rate_basis_points,
         )
         .map_err(bad_request)?;
+        let split = split_gst(
+            line_tax,
+            business_state.as_deref(),
+            input.place_of_supply.as_deref(),
+        );
 
         subtotal_minor = subtotal_minor
             .checked_add(net)
@@ -200,17 +227,26 @@ pub async fn finalize_purchase(
         tax_minor = tax_minor
             .checked_add(line_tax)
             .ok_or_else(|| bad_request("Purchase tax exceeds the supported range"))?;
+        cgst_minor += split.cgst_minor;
+        sgst_minor += split.sgst_minor;
+        igst_minor += split.igst_minor;
         discount_total_minor = discount_total_minor
             .checked_add(line.discount_minor)
             .ok_or_else(|| bad_request("Purchase discount exceeds the supported range"))?;
         line_values.push((
-            line.item_id,
+            item_id,
+            item_name,
+            description,
+            hsn_sac,
             line.quantity_minor,
             unit,
             unit_price_minor,
             line.discount_minor,
             tax_rate_basis_points,
             line_tax,
+            split.cgst_minor,
+            split.sgst_minor,
+            split.igst_minor,
             line_total,
         ));
     }
@@ -229,12 +265,13 @@ pub async fn finalize_purchase(
         r#"INSERT INTO transactions (
                id, business_id, party_id, document_type, document_number,
                status, transaction_date, due_date, subtotal_minor,
-               discount_minor, tax_minor, grand_total_minor,
-               amount_paid_minor, place_of_supply, finalized_at, created_by
+               discount_minor, tax_minor, cgst_minor, sgst_minor, igst_minor,
+               grand_total_minor, amount_paid_minor, place_of_supply,
+               finalized_at, created_by
            )
            VALUES (
                $1, $2, $3, 'purchase', $4, 'finalized', $5, $6, $7,
-               $8, $9, $10, $11, $12, NOW(), $13
+               $8, $9, $10, $11, $12, $13, $14, $15, NOW(), $16
            )"#,
     )
     .bind(purchase_id)
@@ -246,6 +283,9 @@ pub async fn finalize_purchase(
     .bind(subtotal_minor)
     .bind(discount_total_minor)
     .bind(tax_minor)
+    .bind(cgst_minor)
+    .bind(sgst_minor)
+    .bind(igst_minor)
     .bind(grand_total_minor)
     .bind(input.amount_paid_minor)
     .bind(input.place_of_supply)
@@ -258,32 +298,47 @@ pub async fn finalize_purchase(
         sort_order,
         (
             item_id,
+            item_name,
+            description,
+            hsn_sac,
             quantity_minor,
             unit,
             unit_price_minor,
             discount_minor,
             tax_rate,
             line_tax,
+            line_cgst,
+            line_sgst,
+            line_igst,
             line_total,
         ),
     ) in line_values.into_iter().enumerate()
     {
         sqlx::query(
             r#"INSERT INTO transaction_lines (
-                   transaction_id, item_id, quantity_minor, unit,
-                   unit_price_minor, discount_minor, tax_rate_basis_points,
-                   tax_minor, line_total_minor, unit_cost_minor, sort_order
+                   transaction_id, item_id, item_name, description, hsn_sac,
+                   quantity_minor, unit, unit_price_minor, discount_minor,
+                   tax_rate_basis_points, tax_minor, cgst_minor, sgst_minor,
+                   igst_minor, line_total_minor, unit_cost_minor, sort_order
                )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
+               VALUES (
+                   $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
+               )"#,
         )
         .bind(purchase_id)
         .bind(item_id)
+        .bind(item_name)
+        .bind(description)
+        .bind(hsn_sac)
         .bind(quantity_minor)
         .bind(unit)
         .bind(unit_price_minor)
         .bind(discount_minor)
         .bind(tax_rate)
         .bind(line_tax)
+        .bind(line_cgst)
+        .bind(line_sgst)
+        .bind(line_igst)
         .bind(line_total)
         .bind(unit_price_minor)
         .bind(sort_order as i32)
@@ -401,6 +456,9 @@ pub async fn finalize_purchase(
         document_number: Some(document_number),
         status: "finalized".to_owned(),
         subtotal_minor,
+        cgst_minor,
+        sgst_minor,
+        igst_minor,
         tax_minor,
         grand_total_minor,
     };
@@ -554,6 +612,9 @@ pub async fn create_purchase_return(
     let mut subtotal_minor = 0_i64;
     let mut discount_minor = 0_i64;
     let mut tax_minor = 0_i64;
+    let mut cgst_minor = 0_i64;
+    let mut sgst_minor = 0_i64;
+    let mut igst_minor = 0_i64;
     let mut grand_total_minor = 0_i64;
     for requested in &input.lines {
         let Some(source) = source_lines
@@ -573,6 +634,30 @@ pub async fn create_purchase_return(
         let line_tax = proportional_return_amount(
             source.source_tax_minor,
             source.returned_tax_minor,
+            source.source_quantity_minor,
+            source.returned_quantity_minor,
+            requested.quantity_minor,
+        )
+        .map_err(bad_request)?;
+        let line_cgst = proportional_return_amount(
+            source.source_cgst_minor,
+            source.returned_cgst_minor,
+            source.source_quantity_minor,
+            source.returned_quantity_minor,
+            requested.quantity_minor,
+        )
+        .map_err(bad_request)?;
+        let line_sgst = proportional_return_amount(
+            source.source_sgst_minor,
+            source.returned_sgst_minor,
+            source.source_quantity_minor,
+            source.returned_quantity_minor,
+            requested.quantity_minor,
+        )
+        .map_err(bad_request)?;
+        let line_igst = proportional_return_amount(
+            source.source_igst_minor,
+            source.returned_igst_minor,
             source.source_quantity_minor,
             source.returned_quantity_minor,
             requested.quantity_minor,
@@ -599,6 +684,9 @@ pub async fn create_purchase_return(
         tax_minor = tax_minor
             .checked_add(line_tax)
             .ok_or_else(|| bad_request("Purchase return tax exceeds the supported range"))?;
+        cgst_minor += line_cgst;
+        sgst_minor += line_sgst;
+        igst_minor += line_igst;
         grand_total_minor = grand_total_minor
             .checked_add(line_total)
             .ok_or_else(|| bad_request("Purchase return exceeds the supported range"))?;
@@ -610,6 +698,9 @@ pub async fn create_purchase_return(
             line_discount,
             line_subtotal,
             line_tax,
+            line_cgst,
+            line_sgst,
+            line_igst,
             line_total,
         ));
     }
@@ -638,10 +729,11 @@ pub async fn create_purchase_return(
         r#"INSERT INTO transactions (
                id, business_id, party_id, document_type, document_number,
                status, transaction_date, subtotal_minor, discount_minor,
-               tax_minor, grand_total_minor, place_of_supply, finalized_at, created_by
+               tax_minor, cgst_minor, sgst_minor, igst_minor,
+               grand_total_minor, place_of_supply, finalized_at, created_by
            )
            VALUES ($1, $2, $3, 'purchase_return', $4, 'finalized', $5,
-                   $6, $7, $8, $9, $10, NOW(), $11)"#,
+                   $6, $7, $8, $9, $10, $11, $12, $13, NOW(), $14)"#,
     )
     .bind(return_transaction_id)
     .bind(member.business_id)
@@ -651,6 +743,9 @@ pub async fn create_purchase_return(
     .bind(subtotal_minor)
     .bind(discount_minor)
     .bind(tax_minor)
+    .bind(cgst_minor)
+    .bind(sgst_minor)
+    .bind(igst_minor)
     .bind(grand_total_minor)
     .bind(&place_of_supply)
     .bind(member.user_id)
@@ -681,15 +776,19 @@ pub async fn create_purchase_return(
         line_discount,
         line_subtotal,
         line_tax,
+        line_cgst,
+        line_sgst,
+        line_igst,
         line_total,
     ) in return_line_values
     {
         sqlx::query(
             r#"INSERT INTO purchase_return_lines (
                    purchase_return_id, source_line_id, item_id, quantity_minor,
-                   subtotal_minor, discount_minor, tax_minor, total_minor
+                   subtotal_minor, discount_minor, tax_minor, cgst_minor,
+                   sgst_minor, igst_minor, total_minor
                )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
         )
         .bind(purchase_return_id)
         .bind(source_line_id)
@@ -698,6 +797,9 @@ pub async fn create_purchase_return(
         .bind(line_subtotal)
         .bind(line_discount)
         .bind(line_tax)
+        .bind(line_cgst)
+        .bind(line_sgst)
+        .bind(line_igst)
         .bind(line_total)
         .execute(&mut *tx)
         .await
@@ -772,6 +874,9 @@ pub async fn create_purchase_return(
         document_number: Some(document_number),
         status: "finalized".to_owned(),
         subtotal_minor,
+        cgst_minor,
+        sgst_minor,
+        igst_minor,
         tax_minor,
         grand_total_minor,
     };

@@ -414,3 +414,264 @@ pub fn validate_state_code(raw: &str) -> Result<String, &'static str> {
 pub fn csv_escape(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
+
+pub fn format_minor_decimal(minor: i64) -> String {
+    let negative = minor < 0;
+    let abs = minor.unsigned_abs();
+    let rupees = abs / 100;
+    let paise = abs % 100;
+    if negative {
+        format!("-{rupees}.{paise:02}")
+    } else {
+        format!("{rupees}.{paise:02}")
+    }
+}
+
+pub fn format_qty_decimal(minor: i64) -> String {
+    let negative = minor < 0;
+    let abs = minor.unsigned_abs();
+    let whole = abs / 1000;
+    let frac = abs % 1000;
+    let text = if frac == 0 {
+        format!("{whole}")
+    } else {
+        let mut s = format!("{whole}.{frac:03}");
+        while s.ends_with('0') {
+            s.pop();
+        }
+        s
+    };
+    if negative { format!("-{text}") } else { text }
+}
+
+pub fn validate_pincode(raw: &str) -> Result<String, &'static str> {
+    let pin = raw.trim().to_owned();
+    if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("PIN code must be a 6-digit number");
+    }
+    if pin.starts_with('0') {
+        return Err("PIN code cannot start with 0");
+    }
+    Ok(pin)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GstSplit {
+    pub cgst_minor: i64,
+    pub sgst_minor: i64,
+    pub igst_minor: i64,
+    pub is_inter_state: bool,
+}
+
+/// Splits aggregate GST (`tax_minor`) into CGST+SGST (intra-state) or IGST (inter-state).
+/// Guarantees `cgst_minor + sgst_minor + igst_minor == tax_minor`.
+pub fn split_gst(
+    tax_minor: i64,
+    business_state_code: Option<&str>,
+    place_of_supply: Option<&str>,
+) -> GstSplit {
+    let is_inter_state = match (
+        business_state_code.map(str::trim).filter(|s| !s.is_empty()),
+        place_of_supply.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(biz), Some(pos)) => biz != pos,
+        _ => false,
+    };
+
+    if tax_minor == 0 {
+        return GstSplit {
+            cgst_minor: 0,
+            sgst_minor: 0,
+            igst_minor: 0,
+            is_inter_state,
+        };
+    }
+
+    if is_inter_state {
+        GstSplit {
+            cgst_minor: 0,
+            sgst_minor: 0,
+            igst_minor: tax_minor,
+            is_inter_state: true,
+        }
+    } else {
+        let cgst_minor = tax_minor / 2;
+        let sgst_minor = tax_minor - cgst_minor;
+        GstSplit {
+            cgst_minor,
+            sgst_minor,
+            igst_minor: 0,
+            is_inter_state: false,
+        }
+    }
+}
+
+pub fn indian_state_name(code: &str) -> Option<&'static str> {
+    match code.trim() {
+        "01" => Some("Jammu and Kashmir"),
+        "02" => Some("Himachal Pradesh"),
+        "03" => Some("Punjab"),
+        "04" => Some("Chandigarh"),
+        "05" => Some("Uttarakhand"),
+        "06" => Some("Haryana"),
+        "07" => Some("Delhi"),
+        "08" => Some("Rajasthan"),
+        "09" => Some("Uttar Pradesh"),
+        "10" => Some("Bihar"),
+        "11" => Some("Sikkim"),
+        "12" => Some("Arunachal Pradesh"),
+        "13" => Some("Nagaland"),
+        "14" => Some("Manipur"),
+        "15" => Some("Mizoram"),
+        "16" => Some("Tripura"),
+        "17" => Some("Meghalaya"),
+        "18" => Some("Assam"),
+        "19" => Some("West Bengal"),
+        "20" => Some("Jharkhand"),
+        "21" => Some("Odisha"),
+        "22" => Some("Chhattisgarh"),
+        "23" => Some("Madhya Pradesh"),
+        "24" => Some("Gujarat"),
+        "26" => Some("Dadra and Nagar Haveli and Daman and Diu"),
+        "27" => Some("Maharashtra"),
+        "29" => Some("Karnataka"),
+        "30" => Some("Goa"),
+        "31" => Some("Lakshadweep"),
+        "32" => Some("Kerala"),
+        "33" => Some("Tamil Nadu"),
+        "34" => Some("Puducherry"),
+        "35" => Some("Andaman and Nicobar Islands"),
+        "36" => Some("Telangana"),
+        "37" => Some("Andhra Pradesh"),
+        "38" => Some("Ladakh"),
+        "97" => Some("Other Territory"),
+        _ => None,
+    }
+}
+
+pub fn state_code_from_name(name: &str) -> Option<&'static str> {
+    match name.trim().to_lowercase().as_str() {
+        "jammu and kashmir" | "jammu & kashmir" => Some("01"),
+        "himachal pradesh" => Some("02"),
+        "punjab" => Some("03"),
+        "chandigarh" => Some("04"),
+        "uttarakhand" => Some("05"),
+        "haryana" => Some("06"),
+        "delhi" | "nct of delhi" => Some("07"),
+        "rajasthan" => Some("08"),
+        "uttar pradesh" => Some("09"),
+        "bihar" => Some("10"),
+        "sikkim" => Some("11"),
+        "arunachal pradesh" => Some("12"),
+        "nagaland" => Some("13"),
+        "manipur" => Some("14"),
+        "mizoram" => Some("15"),
+        "tripura" => Some("16"),
+        "meghalaya" => Some("17"),
+        "assam" => Some("18"),
+        "west bengal" => Some("19"),
+        "jharkhand" => Some("20"),
+        "odisha" | "orissa" => Some("21"),
+        "chhattisgarh" => Some("22"),
+        "madhya pradesh" => Some("23"),
+        "gujarat" => Some("24"),
+        "dadra and nagar haveli and daman and diu" | "daman and diu" => Some("26"),
+        "maharashtra" => Some("27"),
+        "karnataka" => Some("29"),
+        "goa" => Some("30"),
+        "lakshadweep" => Some("31"),
+        "kerala" => Some("32"),
+        "tamil nadu" => Some("33"),
+        "puducherry" | "pondicherry" => Some("34"),
+        "andaman and nicobar islands" => Some("35"),
+        "telangana" => Some("36"),
+        "andhra pradesh" => Some("37"),
+        "ladakh" => Some("38"),
+        "other territory" => Some("97"),
+        _ => None,
+    }
+}
+
+pub fn amount_in_words_inr(minor: i64) -> String {
+    if minor == 0 {
+        return "Rupees Zero Only".to_owned();
+    }
+    let abs = minor.unsigned_abs();
+    let rupees = abs / 100;
+    let paise = abs % 100;
+
+    fn words_below_100(n: u64) -> String {
+        const ONES: [&str; 20] = [
+            "", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
+            "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen", "Seventeen",
+            "Eighteen", "Nineteen",
+        ];
+        const TENS: [&str; 10] = [
+            "", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety",
+        ];
+        if n < 20 {
+            ONES[n as usize].to_owned()
+        } else {
+            let ten = TENS[(n / 10) as usize];
+            let one = ONES[(n % 10) as usize];
+            if one.is_empty() {
+                ten.to_owned()
+            } else {
+                format!("{ten} {one}")
+            }
+        }
+    }
+
+    fn words_below_1000(n: u64) -> String {
+        if n < 100 {
+            words_below_100(n)
+        } else {
+            let h = n / 100;
+            let rem = n % 100;
+            if rem == 0 {
+                format!("{} Hundred", words_below_100(h))
+            } else {
+                format!("{} Hundred {}", words_below_100(h), words_below_100(rem))
+            }
+        }
+    }
+
+    fn indian_words(mut n: u64) -> String {
+        if n == 0 {
+            return "Zero".to_owned();
+        }
+        let mut parts = Vec::new();
+        let crore = n / 10_000_000;
+        if crore > 0 {
+            parts.push(format!("{} Crore", indian_words(crore)));
+            n %= 10_000_000;
+        }
+        let lakh = n / 100_000;
+        if lakh > 0 {
+            parts.push(format!("{} Lakh", words_below_100(lakh)));
+            n %= 100_000;
+        }
+        let thousand = n / 1_000;
+        if thousand > 0 {
+            parts.push(format!("{} Thousand", words_below_100(thousand)));
+            n %= 1_000;
+        }
+        if n > 0 {
+            parts.push(words_below_1000(n));
+        }
+        parts.join(" ")
+    }
+
+    let prefix = if minor < 0 { "Minus " } else { "" };
+    if paise == 0 {
+        format!("{prefix}Rupees {} Only", indian_words(rupees))
+    } else if rupees == 0 {
+        format!("{prefix}Paise {} Only", words_below_100(paise))
+    } else {
+        format!(
+            "{prefix}Rupees {} and {} Paise Only",
+            indian_words(rupees),
+            words_below_100(paise)
+        )
+    }
+}

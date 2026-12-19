@@ -21,6 +21,7 @@ use crate::{
 pub struct Item {
     pub id: Uuid,
     pub name: String,
+    pub description: Option<String>,
     pub item_code: Option<String>,
     pub barcode: Option<String>,
     pub hsn_sac: Option<String>,
@@ -44,6 +45,8 @@ pub struct Account {
 #[derive(Deserialize, ToSchema)]
 pub struct ItemCreate {
     pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
     pub item_code: Option<String>,
     pub barcode: Option<String>,
     pub hsn_sac: Option<String>,
@@ -149,18 +152,19 @@ pub async fn create_item(
     let mut tx = db.begin().await.map_err(database_error)?;
     let item = sqlx::query_as::<_, Item>(
         r#"INSERT INTO items (
-               business_id, name, item_code, barcode, hsn_sac, item_type, unit,
+               business_id, name, description, item_code, barcode, hsn_sac, item_type, unit,
                sale_price_minor, purchase_price_minor, mrp_minor,
                tax_rate_basis_points, low_stock_quantity
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::BIGINT::NUMERIC / 1000)
-           RETURNING id, name, item_code, barcode, hsn_sac, item_type, unit,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::BIGINT::NUMERIC / 1000)
+           RETURNING id, name, description, item_code, barcode, hsn_sac, item_type, unit,
                      sale_price_minor, purchase_price_minor, mrp_minor,
                      tax_rate_basis_points,
                      ROUND(low_stock_quantity * 1000)::BIGINT AS low_stock_quantity_minor"#,
     )
     .bind(member.business_id)
     .bind(name)
+    .bind(input.description.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(input.item_code.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(input.barcode.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(input.hsn_sac.as_deref().map(str::trim).filter(|s| !s.is_empty()))
@@ -233,7 +237,7 @@ pub async fn update_item(
 
     let mut tx = db.begin().await.map_err(database_error)?;
     let before = sqlx::query_as::<_, Item>(
-        r#"SELECT id, name, item_code, barcode, hsn_sac, item_type, unit,
+        r#"SELECT id, name, description, item_code, barcode, hsn_sac, item_type, unit,
                   sale_price_minor, purchase_price_minor, mrp_minor,
                   tax_rate_basis_points,
                   ROUND(low_stock_quantity * 1000)::BIGINT AS low_stock_quantity_minor
@@ -251,19 +255,20 @@ pub async fn update_item(
     let updated = sqlx::query_as::<_, Item>(
         r#"UPDATE items
            SET name = $3,
-               item_code = $4,
-               barcode = $5,
-               hsn_sac = $6,
-               item_type = $7,
-               unit = $8,
-               sale_price_minor = $9,
-               purchase_price_minor = $10,
-               mrp_minor = $11,
-               tax_rate_basis_points = $12,
-               low_stock_quantity = $13::BIGINT::NUMERIC / 1000,
+               description = $4,
+               item_code = $5,
+               barcode = $6,
+               hsn_sac = $7,
+               item_type = $8,
+               unit = $9,
+               sale_price_minor = $10,
+               purchase_price_minor = $11,
+               mrp_minor = $12,
+               tax_rate_basis_points = $13,
+               low_stock_quantity = $14::BIGINT::NUMERIC / 1000,
                updated_at = NOW()
            WHERE id = $1 AND business_id = $2 AND deleted_at IS NULL
-           RETURNING id, name, item_code, barcode, hsn_sac, item_type, unit,
+           RETURNING id, name, description, item_code, barcode, hsn_sac, item_type, unit,
                      sale_price_minor, purchase_price_minor, mrp_minor,
                      tax_rate_basis_points,
                      ROUND(low_stock_quantity * 1000)::BIGINT AS low_stock_quantity_minor"#,
@@ -271,6 +276,7 @@ pub async fn update_item(
     .bind(item_id)
     .bind(member.business_id)
     .bind(name)
+    .bind(input.description.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(input.item_code.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(input.barcode.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(input.hsn_sac.as_deref().map(str::trim).filter(|s| !s.is_empty()))
@@ -332,7 +338,7 @@ pub async fn list_items(
         .map(|s| format!("%{s}%"));
 
     let items = sqlx::query_as::<_, Item>(
-        r#"SELECT id, name, item_code, barcode, hsn_sac, item_type, unit,
+        r#"SELECT id, name, description, item_code, barcode, hsn_sac, item_type, unit,
                   sale_price_minor, purchase_price_minor, mrp_minor,
                   tax_rate_basis_points,
                   ROUND(low_stock_quantity * 1000)::BIGINT AS low_stock_quantity_minor
@@ -340,6 +346,7 @@ pub async fn list_items(
            WHERE business_id = $1 AND deleted_at IS NULL
              AND ($2::TEXT IS NULL
                   OR name ILIKE $2
+                  OR COALESCE(description, '') ILIKE $2
                   OR COALESCE(item_code, '') ILIKE $2
                   OR COALESCE(barcode, '') ILIKE $2
                   OR COALESCE(hsn_sac, '') ILIKE $2)

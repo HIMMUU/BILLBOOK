@@ -1,9 +1,20 @@
+export type Address = {
+  line1: string
+  line2: string | null
+  state: string
+  state_code: string | null
+  pincode: string
+}
+
 export type Business = {
   id: string
   name: string
   gstin: string | null
   pan: string | null
   state_code: string | null
+  phone: string | null
+  email: string | null
+  address: Address | null
 }
 
 export type BusinessMembership = Business & {
@@ -13,10 +24,12 @@ export type BusinessMembership = Business & {
 export type Party = {
   id: string
   name: string
+  contact_name: string | null
   phone: string | null
   email: string | null
   gstin: string | null
   party_type: string
+  billing_address: Address | null
   credit_limit_minor: number
   credit_period_days: number
   notes: string | null
@@ -35,6 +48,7 @@ export type PartyLedgerEntry = {
 export type Item = {
   id: string
   name: string
+  description: string | null
   item_code: string | null
   barcode: string | null
   hsn_sac: string | null
@@ -77,11 +91,17 @@ export type Transaction = {
   document_number: string | null
   transaction_date: string
   party_name: string | null
+  subtotal_minor: number
+  cgst_minor: number
+  sgst_minor: number
+  igst_minor: number
+  tax_minor: number
   grand_total_minor: number
   amount_paid_minor: number
   amount_returned_minor: number
   status: string
   payment_status: string
+  source_transaction_id: string | null
 }
 
 export type PaymentResponse = {
@@ -112,13 +132,16 @@ export type Invoice = {
   document_number: string | null
   status: string
   subtotal_minor: number
+  cgst_minor: number
+  sgst_minor: number
+  igst_minor: number
   tax_minor: number
   grand_total_minor: number
 }
 
 export type ReturnableLine = {
   source_line_id: string
-  item_id: string
+  item_id: string | null
   item_name: string
   source_quantity_minor: number
   returned_quantity_minor: number
@@ -200,6 +223,7 @@ export type AppTab =
   | 'parties'
   | 'items'
   | 'inventory'
+  | 'quotations'
   | 'sales'
   | 'purchases'
   | 'returns'
