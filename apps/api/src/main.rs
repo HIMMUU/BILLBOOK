@@ -333,7 +333,10 @@ async fn main() {
         .layer(cors)
         .layer(TraceLayer::new_for_http());
 
-    let address = std::env::var("API_ADDRESS").unwrap_or_else(|_| "0.0.0.0:3000".to_owned());
+    let address = std::env::var("API_ADDRESS").unwrap_or_else(|_| {
+        let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_owned());
+        format!("0.0.0.0:{port}")
+    });
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .expect("failed to bind API address");
