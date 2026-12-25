@@ -981,4 +981,22 @@ mod tests {
             assert!(text.contains(expected_font), "font missing for {template_id}");
         }
     }
+
+    #[test]
+    fn pdf_query_accepts_bool_and_numeric_inline_flags() {
+        let q1 = crate::documents::PdfQuery {
+            inline: Some("1".to_owned()),
+        };
+        let q2 = crate::documents::PdfQuery {
+            inline: Some("true".to_owned()),
+        };
+        let q3 = crate::documents::PdfQuery {
+            inline: Some("false".to_owned()),
+        };
+        let q4 = crate::documents::PdfQuery { inline: None };
+        assert!(q1.is_inline());
+        assert!(q2.is_inline());
+        assert!(!q3.is_inline());
+        assert!(!q4.is_inline());
+    }
 }

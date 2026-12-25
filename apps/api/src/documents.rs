@@ -1128,7 +1128,18 @@ pub async fn get_document_detail(
 
 #[derive(Deserialize)]
 pub struct PdfQuery {
-    pub inline: Option<bool>,
+    pub inline: Option<String>,
+}
+
+impl PdfQuery {
+    pub fn is_inline(&self) -> bool {
+        self.inline.as_deref().is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    }
 }
 
 #[utoipa::path(
@@ -1249,7 +1260,7 @@ pub async fn get_document_pdf(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
-    let disp_type = if query.inline.unwrap_or(false) {
+    let disp_type = if query.is_inline() {
         "inline"
     } else {
         "attachment"

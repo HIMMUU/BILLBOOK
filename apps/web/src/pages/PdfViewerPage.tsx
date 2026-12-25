@@ -10,7 +10,7 @@ async function fetchPdfBundle(documentId: string) {
     throw new Error('Please sign in to BillBook in your main tab, then click Refresh.')
   }
   const [blob, detail] = await Promise.all([
-    api<Blob>(`/documents/${documentId}/pdf?inline=1&t=${Date.now()}`),
+    api<Blob>(`/documents/${documentId}/pdf?inline=true&t=${Date.now()}`),
     api<DocumentDetail>(`/documents/${documentId}`).catch(() => null),
   ])
   if (!blob || blob.size === 0) {
