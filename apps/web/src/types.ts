@@ -6,6 +6,35 @@ export type Address = {
   pincode: string
 }
 
+export type InvoiceTemplateId =
+  | 'classic_emerald'
+  | 'modern_minimal'
+  | 'executive_navy'
+  | 'bold_banner'
+  | 'royal_bordered'
+  | 'accent_sidebar'
+  | 'warm_editorial'
+  | 'tech_mono'
+  | 'compact_gst'
+  | 'gradient_card'
+
+export type InvoiceStyle = {
+  template_id: InvoiceTemplateId
+  primary_color: string
+  accent_color: string
+  font_family: 'helvetica' | 'times' | 'courier'
+  font_scale: number
+  logo_size: 'sm' | 'md' | 'lg'
+  show_logo: boolean
+  show_bank_details: boolean
+  show_stamp: boolean
+  show_terms: boolean
+  show_amount_in_words: boolean
+  show_payment_history: boolean
+  compact_rows: boolean
+  footer_note: string | null
+}
+
 export type Business = {
   id: string
   name: string
@@ -23,6 +52,7 @@ export type Business = {
   bank_ifsc: string | null
   bank_branch: string | null
   terms_and_conditions: string | null
+  invoice_style: InvoiceStyle
 }
 
 export type BusinessMembership = Omit<Business, 'logo_data_url' | 'stamp_signature_data_url'> & {
@@ -313,3 +343,4 @@ export type AppTab =
   | 'reports'
   | 'transactions'
   | 'payments'
+  | 'design'

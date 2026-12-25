@@ -15,7 +15,7 @@ use crate::{
     error::{ApiError, AppState, bad_request, database_error, internal_error, service_unavailable},
     helpers::{csv_escape, format_minor_decimal},
     pdf::{
-        PdfBankDetails, PdfParty, PdfSummary, PdfSummaryRow, format_address_json,
+        InvoiceStyle, PdfBankDetails, PdfParty, PdfSummary, PdfSummaryRow, format_address_json,
         render_summary_pdf,
     },
 };
@@ -157,6 +157,7 @@ struct SummaryBusinessRow {
     bank_account_number: Option<String>,
     bank_ifsc: Option<String>,
     bank_branch: Option<String>,
+    invoice_style: serde_json::Value,
 }
 
 #[derive(sqlx::FromRow)]
@@ -704,7 +705,7 @@ pub async fn sales_summary_pdf(
         r#"SELECT name, phone, email, gstin, address,
                   logo_data_url, stamp_signature_data_url,
                   bank_account_name, bank_name, bank_account_number,
-                  bank_ifsc, bank_branch
+                  bank_ifsc, bank_branch, invoice_style
            FROM businesses
            WHERE id = $1"#,
     )
@@ -756,6 +757,7 @@ pub async fn sales_summary_pdf(
         logo_data_url: biz.logo_data_url,
         stamp_signature_data_url: biz.stamp_signature_data_url,
         rows: pdf_rows,
+        style: InvoiceStyle::from_json(Some(&biz.invoice_style)),
     };
 
     let bytes = tokio::task::spawn_blocking(move || render_summary_pdf(&summary))

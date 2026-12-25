@@ -55,6 +55,7 @@ struct HealthResponse {
         businesses::get_business,
         businesses::create_business,
         businesses::update_business,
+        businesses::update_invoice_style,
         parties::create_party,
         parties::update_party,
         parties::list_parties,
@@ -95,6 +96,7 @@ struct HealthResponse {
         businesses::Business,
         businesses::BusinessMembership,
         businesses::BusinessCreate,
+        pdf::InvoiceStyle,
         auth::SignupCreate,
         auth::LoginCreate,
         auth::RefreshCreate,
@@ -451,6 +453,10 @@ async fn main() {
             get(businesses::get_business).put(businesses::update_business),
         )
         .route(
+            "/api/v1/businesses/{business_id}/invoice-style",
+            put(businesses::update_invoice_style),
+        )
+        .route(
             "/api/v1/parties",
             get(parties::list_parties).post(parties::create_party),
         )
@@ -554,8 +560,8 @@ mod tests {
         validate_ifsc, validate_pan, validate_pincode,
     };
     use crate::pdf::{
-        PdfBankDetails, PdfDocument, PdfLine, PdfParty, PdfPaymentRecord, PdfSummary,
-        PdfSummaryRow, render_document_pdf, render_summary_pdf,
+        InvoiceStyle, PdfBankDetails, PdfDocument, PdfLine, PdfParty, PdfPaymentRecord,
+        PdfSummary, PdfSummaryRow, VALID_TEMPLATE_IDS, render_document_pdf, render_summary_pdf,
     };
 
     #[test]
@@ -745,6 +751,7 @@ mod tests {
             grand_total_minor: 118_000,
             amount_paid_minor: 50_000,
             notes: Some("Thank you.".to_owned()),
+            style: InvoiceStyle::default(),
         };
 
         let bytes = render_document_pdf(&doc);
@@ -778,6 +785,7 @@ mod tests {
             bank_details: PdfBankDetails::default(),
             logo_data_url: None,
             stamp_signature_data_url: None,
+            style: InvoiceStyle::default(),
             rows: vec![PdfSummaryRow {
                 sequence: 1,
                 customer_name: "Client Corp".to_owned(),
@@ -861,6 +869,7 @@ mod tests {
             grand_total_minor: 1180,
             amount_paid_minor: 0,
             notes: None,
+            style: InvoiceStyle::default(),
         };
         let bytes = render_document_pdf(&doc);
         assert!(bytes.starts_with(b"%PDF-1.4\n"));
@@ -868,5 +877,108 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains("/ImLogo"));
         assert!(!text.contains("/ImStamp"));
+    }
+
+    #[test]
+    fn generates_all_ten_invoice_templates_with_custom_styles() {
+        assert_eq!(VALID_TEMPLATE_IDS.len(), 10);
+        for (idx, template_id) in VALID_TEMPLATE_IDS.iter().enumerate() {
+            let font_family = match idx % 3 {
+                1 => "times",
+                2 => "courier",
+                _ => "helvetica",
+            };
+            let style = InvoiceStyle {
+                template_id: (*template_id).to_owned(),
+                primary_color: "#1e3a8a".to_owned(),
+                accent_color: "#eff6ff".to_owned(),
+                font_family: font_family.to_owned(),
+                font_scale: 1.15,
+                logo_size: "lg".to_owned(),
+                show_logo: false,
+                show_bank_details: idx % 2 == 0,
+                show_stamp: idx % 2 == 0,
+                show_terms: false,
+                show_amount_in_words: idx % 2 == 0,
+                show_payment_history: false,
+                compact_rows: idx % 2 == 1,
+                footer_note: Some("Custom studio footer note".to_owned()),
+            };
+            assert!(style.validate().is_ok(), "template {template_id} should validate");
+
+            let doc = PdfDocument {
+                document_type: "invoice".to_owned(),
+                document_number: format!("INV/2026/27/{:04}", idx + 1),
+                status: "finalized".to_owned(),
+                payment_status: Some("unpaid".to_owned()),
+                transaction_date: "2026-12-26".to_owned(),
+                due_date: None,
+                place_of_supply: Some("27".to_owned()),
+                source_quotation_number: None,
+                seller: PdfParty {
+                    name: "Apex Traders".to_owned(),
+                    contact_name: None,
+                    address_lines: vec!["Mumbai - 400001".to_owned()],
+                    phone: Some("9876543210".to_owned()),
+                    email: None,
+                    gstin: Some("27AAPFU0939F1ZV".to_owned()),
+                },
+                buyer: None,
+                bank_details: PdfBankDetails {
+                    account_name: Some("Apex Traders".to_owned()),
+                    bank_name: Some("HDFC Bank".to_owned()),
+                    account_number: Some("1234567890".to_owned()),
+                    ifsc: Some("HDFC0001234".to_owned()),
+                    branch: None,
+                },
+                logo_data_url: None,
+                stamp_signature_data_url: None,
+                terms_and_conditions: Some("Hidden terms text".to_owned()),
+                lines: vec![PdfLine {
+                    item_name: "Web Design".to_owned(),
+                    description: Some("Responsive website".to_owned()),
+                    hsn_sac: Some("9983".to_owned()),
+                    quantity_minor: 1_000,
+                    unit: "pcs".to_owned(),
+                    unit_price_minor: 50_000,
+                    discount_minor: 0,
+                    taxable_minor: 50_000,
+                    tax_rate_basis_points: 1_800,
+                    cgst_minor: 4_500,
+                    sgst_minor: 4_500,
+                    igst_minor: 0,
+                    line_total_minor: 59_000,
+                }],
+                payments: vec![PdfPaymentRecord {
+                    payment_date: "2026-12-26".to_owned(),
+                    payment_mode: "upi".to_owned(),
+                    reference: None,
+                    amount_minor: 10_000,
+                }],
+                subtotal_minor: 50_000,
+                discount_minor: 0,
+                cgst_minor: 4_500,
+                sgst_minor: 4_500,
+                igst_minor: 0,
+                tax_minor: 9_000,
+                grand_total_minor: 59_000,
+                amount_paid_minor: 10_000,
+                notes: None,
+                style,
+            };
+            let bytes = render_document_pdf(&doc);
+            assert!(bytes.starts_with(b"%PDF-1.4\n"), "header failed for {template_id}");
+            assert!(bytes.ends_with(b"%%EOF\n"), "footer failed for {template_id}");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("Custom studio footer note"), "footer note missing for {template_id}");
+            assert!(!text.contains("Hidden terms text"), "terms should be hidden for {template_id}");
+            assert!(!text.contains("PAYMENTS RECEIVED"), "payments should be hidden for {template_id}");
+            let expected_font = match font_family {
+                "times" => "/BaseFont /Times-Roman",
+                "courier" => "/BaseFont /Courier",
+                _ => "/BaseFont /Helvetica",
+            };
+            assert!(text.contains(expected_font), "font missing for {template_id}");
+        }
     }
 }

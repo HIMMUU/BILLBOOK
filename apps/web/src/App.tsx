@@ -13,6 +13,7 @@ import {
   IconLogOut,
   IconMenu,
   IconPackage,
+  IconPalette,
   IconReceipt,
   IconRotateCcw,
   IconSearch,
@@ -40,6 +41,7 @@ const loadQuotations = () => import('./pages/QuotationsPage')
 const loadReports = () => import('./pages/ReportsPage')
 const loadSales = () => import('./pages/SalesPage')
 const loadTransactions = () => import('./pages/TransactionsPage')
+const loadDesign = () => import('./pages/InvoiceDesignPage')
 const loadPdfViewer = () => import('./pages/PdfViewerPage')
 
 const PdfViewerPage = lazy(() => loadPdfViewer().then((m) => ({ default: m.PdfViewerPage })))
@@ -60,6 +62,9 @@ const SalesPage = lazy(() => loadSales().then((m) => ({ default: m.SalesPage }))
 const TransactionsPage = lazy(() =>
   loadTransactions().then((m) => ({ default: m.TransactionsPage })),
 )
+const InvoiceDesignPage = lazy(() =>
+  loadDesign().then((m) => ({ default: m.InvoiceDesignPage })),
+)
 
 const PRELOADERS: Record<AppTab, () => Promise<unknown>> = {
   dashboard: loadDashboard,
@@ -75,6 +80,7 @@ const PRELOADERS: Record<AppTab, () => Promise<unknown>> = {
   reports: loadReports,
   transactions: loadTransactions,
   payments: loadPayments,
+  design: loadDesign,
 }
 
 type NavEntry = {
@@ -114,6 +120,10 @@ const NAV_GROUPS: { label: string; items: NavEntry[] }[] = [
       { id: 'expenses', label: 'Expenses', icon: <IconCreditCard size={17} /> },
       { id: 'reports', label: 'Reports & GST', icon: <IconBarChart size={17} /> },
     ],
+  },
+  {
+    label: 'Customize',
+    items: [{ id: 'design', label: 'Invoice Design', icon: <IconPalette size={17} /> }],
   },
 ]
 
@@ -531,6 +541,12 @@ function BillBookWorkspace() {
               />
             )}
             {tab === 'payments' && <PaymentsPage enabled={Boolean(resolvedBusinessId)} />}
+            {tab === 'design' && (
+              <InvoiceDesignPage
+                enabled={Boolean(resolvedBusinessId)}
+                activeBusiness={activeBusiness}
+              />
+            )}
           </Suspense>
         </main>
       </div>

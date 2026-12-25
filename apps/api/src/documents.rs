@@ -25,8 +25,8 @@ use crate::{
         payment_account_code, post_journal_entry, split_gst, validate_state_code, write_audit_log,
     },
     pdf::{
-        PdfBankDetails, PdfDocument, PdfLine, PdfParty, PdfPaymentRecord, format_address_json,
-        render_document_pdf,
+        InvoiceStyle, PdfBankDetails, PdfDocument, PdfLine, PdfParty, PdfPaymentRecord,
+        format_address_json, render_document_pdf,
     },
 };
 
@@ -153,6 +153,7 @@ pub struct DocumentDetail {
     pub terms_and_conditions: Option<String>,
     pub logo_data_url: Option<String>,
     pub stamp_signature_data_url: Option<String>,
+    pub invoice_style: InvoiceStyle,
     pub bank_details: DocumentBankDetails,
     pub seller: DocumentPartyDetail,
     pub buyer: Option<DocumentPartyDetail>,
@@ -856,6 +857,7 @@ struct DocBusinessRow {
     bank_ifsc: Option<String>,
     bank_branch: Option<String>,
     terms_and_conditions: Option<String>,
+    invoice_style: serde_json::Value,
 }
 
 #[derive(sqlx::FromRow)]
@@ -913,7 +915,7 @@ async fn load_document_detail(
         r#"SELECT name, phone, email, gstin, state_code, address,
                   logo_data_url, stamp_signature_data_url,
                   bank_account_name, bank_name, bank_account_number,
-                  bank_ifsc, bank_branch, terms_and_conditions
+                  bank_ifsc, bank_branch, terms_and_conditions, invoice_style
            FROM businesses
            WHERE id = $1"#,
     )
@@ -1098,6 +1100,7 @@ async fn load_document_detail(
         terms_and_conditions: biz.terms_and_conditions,
         logo_data_url: biz.logo_data_url,
         stamp_signature_data_url: biz.stamp_signature_data_url,
+        invoice_style: InvoiceStyle::from_json(Some(&biz.invoice_style)),
         bank_details,
         seller,
         buyer,
@@ -1187,6 +1190,7 @@ pub async fn get_document_pdf(
         logo_data_url: detail.logo_data_url,
         stamp_signature_data_url: detail.stamp_signature_data_url,
         terms_and_conditions: detail.terms_and_conditions,
+        style: detail.invoice_style,
         lines: detail
             .lines
             .into_iter()

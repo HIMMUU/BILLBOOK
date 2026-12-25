@@ -9,6 +9,7 @@ import {
   IconCreditCard,
   IconEdit,
   IconFileText,
+  IconPalette,
   IconPlus,
   IconReceipt,
   IconTrendingUp,
@@ -272,6 +273,13 @@ export function DashboardPage({
               onClick={() => onNavigate('reports')}
             >
               <IconBarChart size={16} /> Reports
+            </button>
+            <button
+              className="secondary-btn"
+              type="button"
+              onClick={() => onNavigate('design')}
+            >
+              <IconPalette size={16} /> Invoice design
             </button>
           </div>
         )}

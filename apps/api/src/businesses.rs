@@ -19,6 +19,7 @@ use crate::{
         validate_state_code, write_audit_log,
     },
     parties::{Address, normalize_address},
+    pdf::InvoiceStyle,
 };
 
 #[derive(Deserialize, ToSchema)]
@@ -51,7 +52,7 @@ pub struct BusinessCreate {
     pub terms_and_conditions: Option<String>,
 }
 
-#[derive(Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Serialize, ToSchema)]
 pub struct Business {
     pub id: Uuid,
     pub name: String,
@@ -69,9 +70,55 @@ pub struct Business {
     pub bank_ifsc: Option<String>,
     pub bank_branch: Option<String>,
     pub terms_and_conditions: Option<String>,
+    pub invoice_style: InvoiceStyle,
 }
 
-#[derive(Serialize, ToSchema, sqlx::FromRow)]
+#[derive(sqlx::FromRow)]
+struct BusinessRow {
+    id: Uuid,
+    name: String,
+    gstin: Option<String>,
+    pan: Option<String>,
+    state_code: Option<String>,
+    phone: Option<String>,
+    email: Option<String>,
+    address: Option<serde_json::Value>,
+    logo_data_url: Option<String>,
+    stamp_signature_data_url: Option<String>,
+    bank_account_name: Option<String>,
+    bank_name: Option<String>,
+    bank_account_number: Option<String>,
+    bank_ifsc: Option<String>,
+    bank_branch: Option<String>,
+    terms_and_conditions: Option<String>,
+    invoice_style: serde_json::Value,
+}
+
+impl From<BusinessRow> for Business {
+    fn from(row: BusinessRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            gstin: row.gstin,
+            pan: row.pan,
+            state_code: row.state_code,
+            phone: row.phone,
+            email: row.email,
+            address: row.address,
+            logo_data_url: row.logo_data_url,
+            stamp_signature_data_url: row.stamp_signature_data_url,
+            bank_account_name: row.bank_account_name,
+            bank_name: row.bank_name,
+            bank_account_number: row.bank_account_number,
+            bank_ifsc: row.bank_ifsc,
+            bank_branch: row.bank_branch,
+            terms_and_conditions: row.terms_and_conditions,
+            invoice_style: InvoiceStyle::from_json(Some(&row.invoice_style)),
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct BusinessMembership {
     pub id: Uuid,
     pub name: String,
@@ -89,7 +136,55 @@ pub struct BusinessMembership {
     pub bank_ifsc: Option<String>,
     pub bank_branch: Option<String>,
     pub terms_and_conditions: Option<String>,
+    pub invoice_style: InvoiceStyle,
     pub role: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct BusinessMembershipRow {
+    id: Uuid,
+    name: String,
+    gstin: Option<String>,
+    pan: Option<String>,
+    state_code: Option<String>,
+    phone: Option<String>,
+    email: Option<String>,
+    address: Option<serde_json::Value>,
+    has_logo: bool,
+    has_stamp_signature: bool,
+    bank_account_name: Option<String>,
+    bank_name: Option<String>,
+    bank_account_number: Option<String>,
+    bank_ifsc: Option<String>,
+    bank_branch: Option<String>,
+    terms_and_conditions: Option<String>,
+    invoice_style: serde_json::Value,
+    role: String,
+}
+
+impl From<BusinessMembershipRow> for BusinessMembership {
+    fn from(row: BusinessMembershipRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            gstin: row.gstin,
+            pan: row.pan,
+            state_code: row.state_code,
+            phone: row.phone,
+            email: row.email,
+            address: row.address,
+            has_logo: row.has_logo,
+            has_stamp_signature: row.has_stamp_signature,
+            bank_account_name: row.bank_account_name,
+            bank_name: row.bank_name,
+            bank_account_number: row.bank_account_number,
+            bank_ifsc: row.bank_ifsc,
+            bank_branch: row.bank_branch,
+            terms_and_conditions: row.terms_and_conditions,
+            invoice_style: InvoiceStyle::from_json(Some(&row.invoice_style)),
+            role: row.role,
+        }
+    }
 }
 
 struct ValidatedBusiness {
@@ -221,12 +316,12 @@ pub async fn list_businesses(
 ) -> Result<Json<Vec<BusinessMembership>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     let user_id = authenticated_user(db, &state, &headers).await?;
-    let businesses = sqlx::query_as::<_, BusinessMembership>(
+    let rows = sqlx::query_as::<_, BusinessMembershipRow>(
         r#"SELECT b.id, b.name, b.gstin, b.pan, b.state_code, b.phone, b.email, b.address,
                   (b.logo_data_url IS NOT NULL) AS has_logo,
                   (b.stamp_signature_data_url IS NOT NULL) AS has_stamp_signature,
                   b.bank_account_name, b.bank_name, b.bank_account_number,
-                  b.bank_ifsc, b.bank_branch, b.terms_and_conditions, m.role
+                  b.bank_ifsc, b.bank_branch, b.terms_and_conditions, b.invoice_style, m.role
            FROM businesses AS b
            JOIN memberships AS m ON m.business_id = b.id
            WHERE m.user_id = $1
@@ -238,7 +333,7 @@ pub async fn list_businesses(
     .fetch_all(db)
     .await
     .map_err(database_error)?;
-    Ok(Json(businesses))
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
 
 #[utoipa::path(
@@ -257,11 +352,11 @@ pub async fn get_business(
     if member.business_id != target_id {
         return Err(forbidden("Business ID does not match active business header"));
     }
-    let business = sqlx::query_as::<_, Business>(
+    let row = sqlx::query_as::<_, BusinessRow>(
         r#"SELECT id, name, gstin, pan, state_code, phone, email, address,
                   logo_data_url, stamp_signature_data_url,
                   bank_account_name, bank_name, bank_account_number,
-                  bank_ifsc, bank_branch, terms_and_conditions
+                  bank_ifsc, bank_branch, terms_and_conditions, invoice_style
            FROM businesses
            WHERE id = $1 AND deleted_at IS NULL"#,
     )
@@ -269,7 +364,7 @@ pub async fn get_business(
     .fetch_one(db)
     .await
     .map_err(database_error)?;
-    Ok(Json(business))
+    Ok(Json(row.into()))
 }
 
 #[utoipa::path(
@@ -288,7 +383,7 @@ pub async fn create_business(
     let valid = validate_business_fields(&input)?;
 
     let mut tx = db.begin().await.map_err(database_error)?;
-    let business = sqlx::query_as::<_, Business>(
+    let row = sqlx::query_as::<_, BusinessRow>(
         r#"INSERT INTO businesses (
                name, gstin, pan, state_code, phone, email, address,
                logo_data_url, stamp_signature_data_url,
@@ -299,7 +394,7 @@ pub async fn create_business(
            RETURNING id, name, gstin, pan, state_code, phone, email, address,
                      logo_data_url, stamp_signature_data_url,
                      bank_account_name, bank_name, bank_account_number,
-                     bank_ifsc, bank_branch, terms_and_conditions"#,
+                     bank_ifsc, bank_branch, terms_and_conditions, invoice_style"#,
     )
     .bind(valid.name)
     .bind(valid.gstin)
@@ -319,6 +414,7 @@ pub async fn create_business(
     .fetch_one(&mut *tx)
     .await
     .map_err(database_error)?;
+    let business: Business = row.into();
 
     sqlx::query(
         r#"INSERT INTO accounts (business_id, code, name, account_type)
@@ -396,11 +492,11 @@ pub async fn update_business(
     let valid = validate_business_fields(&input)?;
 
     let mut tx = db.begin().await.map_err(database_error)?;
-    let before = sqlx::query_as::<_, Business>(
+    let before_row = sqlx::query_as::<_, BusinessRow>(
         r#"SELECT id, name, gstin, pan, state_code, phone, email, address,
                   logo_data_url, stamp_signature_data_url,
                   bank_account_name, bank_name, bank_account_number,
-                  bank_ifsc, bank_branch, terms_and_conditions
+                  bank_ifsc, bank_branch, terms_and_conditions, invoice_style
            FROM businesses
            WHERE id = $1 AND deleted_at IS NULL
            FOR UPDATE"#,
@@ -409,8 +505,9 @@ pub async fn update_business(
     .fetch_one(&mut *tx)
     .await
     .map_err(database_error)?;
+    let before: Business = before_row.into();
 
-    let updated = sqlx::query_as::<_, Business>(
+    let updated_row = sqlx::query_as::<_, BusinessRow>(
         r#"UPDATE businesses
            SET name = $2,
                gstin = $3,
@@ -432,7 +529,7 @@ pub async fn update_business(
            RETURNING id, name, gstin, pan, state_code, phone, email, address,
                      logo_data_url, stamp_signature_data_url,
                      bank_account_name, bank_name, bank_account_number,
-                     bank_ifsc, bank_branch, terms_and_conditions"#,
+                     bank_ifsc, bank_branch, terms_and_conditions, invoice_style"#,
     )
     .bind(member.business_id)
     .bind(valid.name)
@@ -453,6 +550,7 @@ pub async fn update_business(
     .fetch_one(&mut *tx)
     .await
     .map_err(database_error)?;
+    let updated: Business = updated_row.into();
 
     write_audit_log(
         &mut *tx,
@@ -471,4 +569,64 @@ pub async fn update_business(
 
     tx.commit().await.map_err(database_error)?;
     Ok(Json(updated))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/businesses/{business_id}/invoice-style",
+    params(("business_id" = Uuid, Path, description = "Business identifier")),
+    request_body = InvoiceStyle,
+    responses((status = 200, description = "Invoice design style updated", body = InvoiceStyle))
+)]
+pub async fn update_invoice_style(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(target_id): AxumPath<Uuid>,
+    Json(input): Json<InvoiceStyle>,
+) -> Result<Json<InvoiceStyle>, ApiError> {
+    let db = state.db.as_ref().ok_or_else(service_unavailable)?;
+    let member = verified_writer_member(db, &state, &headers, &["owner", "admin"]).await?;
+    if member.business_id != target_id {
+        return Err(forbidden("Business ID does not match active business header"));
+    }
+    let style = input.validate().map_err(bad_request)?;
+    let style_json = serde_json::to_value(&style)
+        .map_err(|_| bad_request("Invalid invoice style payload"))?;
+
+    let mut tx = db.begin().await.map_err(database_error)?;
+    let before_json = sqlx::query_scalar::<_, serde_json::Value>(
+        r#"SELECT invoice_style FROM businesses WHERE id = $1 AND deleted_at IS NULL FOR UPDATE"#,
+    )
+    .bind(member.business_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(database_error)?;
+
+    sqlx::query(
+        r#"UPDATE businesses SET invoice_style = $2, updated_at = NOW()
+           WHERE id = $1 AND deleted_at IS NULL"#,
+    )
+    .bind(member.business_id)
+    .bind(&style_json)
+    .execute(&mut *tx)
+    .await
+    .map_err(database_error)?;
+
+    write_audit_log(
+        &mut *tx,
+        AuditLogEntry {
+            business_id: member.business_id,
+            actor_user_id: member.user_id,
+            action: "update_style",
+            entity_type: "business",
+            entity_id: Some(member.business_id),
+            before_data: Some(before_json),
+            after_data: Some(style_json),
+            idempotency_key: None,
+        },
+    )
+    .await?;
+
+    tx.commit().await.map_err(database_error)?;
+    Ok(Json(style))
 }
