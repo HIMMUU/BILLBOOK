@@ -121,11 +121,29 @@ struct PdfImage {
     color_space: &'static str,
 }
 
-/// Parses JPEG SOF marker to get width, height, and color space for PDF `/DCTDecode`.
+/// Safely truncates text by Unicode scalar count (never slices mid-UTF-8 char).
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = text.chars().take(keep).collect();
+    format!("{prefix}...")
+}
+
+/// Parses a baseline/sequential/progressive 8-bit JPEG SOF marker for PDF `/DCTDecode`.
+/// Stops at SOS (`0xDA`) so compressed scan bytes cannot spoof a header, and rejects
+/// lossless (`0xC3`) or truncated JPEGs that break browser PDF viewers.
 fn parse_jpeg(bytes: &[u8]) -> Option<PdfImage> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+    if bytes.len() < 16 || bytes.len() > 512 * 1024 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
     }
+    // Require an EOI marker near the tail so truncated uploads never corrupt the PDF.
+    let tail_start = bytes.len().saturating_sub(16);
+    if !bytes[tail_start..].windows(2).any(|w| w == [0xFF, 0xD9]) {
+        return None;
+    }
+
     let mut i = 2;
     while i + 3 < bytes.len() {
         if bytes[i] != 0xFF {
@@ -140,8 +158,12 @@ fn parse_jpeg(bytes: &[u8]) -> Option<PdfImage> {
         }
         let marker = bytes[i];
         i += 1;
-        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             continue;
+        }
+        // Stop before Start of Scan (entropy data) or End of Image.
+        if marker == 0xDA || marker == 0xD9 {
+            break;
         }
         if i + 2 > bytes.len() {
             break;
@@ -150,7 +172,12 @@ fn parse_jpeg(bytes: &[u8]) -> Option<PdfImage> {
         if seg_len < 2 || i + seg_len > bytes.len() {
             break;
         }
-        if matches!(marker, 0xC0..=0xC3) && seg_len >= 7 {
+        // SOF0 (Baseline), SOF1 (Extended Sequential), SOF2 (Progressive)
+        if matches!(marker, 0xC0..=0xC2) && seg_len >= 8 && i + 8 <= bytes.len() {
+            let precision = bytes[i + 2];
+            if precision != 8 {
+                return None;
+            }
             let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
             let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
             let components = bytes[i + 7];
@@ -160,7 +187,7 @@ fn parse_jpeg(bytes: &[u8]) -> Option<PdfImage> {
                 4 => "/DeviceCMYK",
                 _ => return None,
             };
-            if width > 0 && height > 0 {
+            if (1..=4096).contains(&width) && (1..=4096).contains(&height) {
                 return Some(PdfImage {
                     bytes: bytes.to_vec(),
                     width,
@@ -168,22 +195,39 @@ fn parse_jpeg(bytes: &[u8]) -> Option<PdfImage> {
                     color_space,
                 });
             }
+            return None;
         }
         i += seg_len;
     }
     None
 }
 
-fn image_from_data_url(data_url: Option<&str>) -> Option<PdfImage> {
-    let raw = decode_jpeg_data_url(data_url?)?;
-    parse_jpeg(&raw)
+fn image_from_data_url(data_url: Option<&str>, label: &str) -> Option<PdfImage> {
+    let url = data_url?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let Some(raw) = decode_jpeg_data_url(url) else {
+        tracing::warn!(image = label, "skipping non-JPEG or invalid branding image in PDF");
+        return None;
+    };
+    let parsed = parse_jpeg(&raw);
+    if parsed.is_none() {
+        tracing::warn!(image = label, bytes = raw.len(), "skipping unsupported/corrupt JPEG in PDF");
+    }
+    parsed
 }
 
 fn fit_image(img: &PdfImage, max_w: f32, max_h: f32) -> (f32, f32) {
-    let w = img.width as f32;
-    let h = img.height as f32;
+    let w = (img.width as f32).max(1.0);
+    let h = (img.height as f32).max(1.0);
     let scale = (max_w / w).min(max_h / h);
-    (w * scale, h * scale)
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (w * safe_scale, h * safe_scale)
 }
 
 pub fn format_address_json(addr: Option<&serde_json::Value>) -> Vec<String> {
@@ -454,11 +498,7 @@ fn draw_stamp_signature_box(
 
     page.set_fill_rgb(0.07, 0.09, 0.15);
     let label = format!("For {seller_name}");
-    let short_label = if label.len() > 30 {
-        format!("{}...", &label[..27])
-    } else {
-        label
-    };
+    let short_label = truncate_chars(&label, 30);
     page.text_right("F2", 8.2, right_x - 8.0, top_y - 13.0, &short_label);
 
     if let Some(img) = stamp {
@@ -511,8 +551,8 @@ pub fn render_document_pdf(doc: &PdfDocument) -> Vec<u8> {
         "TAX INVOICE"
     };
 
-    let logo = image_from_data_url(doc.logo_data_url.as_deref());
-    let stamp = image_from_data_url(doc.stamp_signature_data_url.as_deref());
+    let logo = image_from_data_url(doc.logo_data_url.as_deref(), "logo");
+    let stamp = image_from_data_url(doc.stamp_signature_data_url.as_deref(), "stamp_signature");
 
     let mut pages: Vec<PageBuilder> = Vec::new();
     let mut page = PageBuilder::new();
@@ -1004,8 +1044,8 @@ fn draw_summary_header(page: &mut PageBuilder, y: f32) -> f32 {
 }
 
 pub fn render_summary_pdf(summary: &PdfSummary) -> Vec<u8> {
-    let logo = image_from_data_url(summary.logo_data_url.as_deref());
-    let stamp = image_from_data_url(summary.stamp_signature_data_url.as_deref());
+    let logo = image_from_data_url(summary.logo_data_url.as_deref(), "logo");
+    let stamp = image_from_data_url(summary.stamp_signature_data_url.as_deref(), "stamp_signature");
 
     let mut pages: Vec<PageBuilder> = Vec::new();
     let mut page = PageBuilder::new();
@@ -1066,11 +1106,7 @@ pub fn render_summary_pdf(summary: &PdfSummary) -> Vec<u8> {
             page.rect_fill(MARGIN, y - row_h, CONTENT_W, row_h);
         }
         let ty = y - 12.0;
-        let short_name = if row.customer_name.len() > 20 {
-            format!("{}...", &row.customer_name[..17])
-        } else {
-            row.customer_name.clone()
-        };
+        let short_name = truncate_chars(&row.customer_name, 20);
         page.set_fill_rgb(0.07, 0.09, 0.15);
         page.text("F1", 7.0, S_SEQ_X + 3.0, ty, &row.sequence.to_string());
         page.text("F1", 7.0, S_NAME_X, ty, &short_name);

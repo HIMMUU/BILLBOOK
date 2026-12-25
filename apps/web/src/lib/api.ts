@@ -92,12 +92,42 @@ export async function refreshAccessToken(): Promise<string> {
   }
 }
 
+function friendlyHttpError(status: number): string {
+  switch (status) {
+    case 400:
+      return 'Invalid request. Please check your entered values.'
+    case 403:
+      return 'You do not have permission to perform this action.'
+    case 404:
+      return 'The requested item was not found.'
+    case 409:
+      return 'This action conflicts with an existing record.'
+    case 413:
+      return 'Uploaded image or request is too large (max 2 MB).'
+    case 422:
+      return 'Some fields have invalid values. Please check and retry.'
+    case 429:
+      return 'Too many requests. Please wait a minute and try again.'
+    case 502:
+    case 503:
+    case 504:
+      return 'Server is waking up or temporarily unavailable. Please retry in a few seconds.'
+    default:
+      return 'Request failed. Please try again.'
+  }
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   if (!navigator.onLine) {
-    throw new Error('You are offline. This change has not been saved.')
+    throw new Error('You are offline. Check your internet connection and try again.')
   }
   const url = `${API_URL}${path}`
-  const request = (accessToken: string | null) => {
+  const isPdf = path.includes('/pdf')
+  const timeoutMs = isPdf ? 60_000 : 45_000
+
+  const request = async (accessToken: string | null) => {
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs)
     const headers = new Headers(init?.headers)
     if (!headers.has('Content-Type') && init?.body) {
       headers.set('Content-Type', 'application/json')
@@ -105,7 +135,16 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     const businessId = localStorage.getItem('billbook-business-id')
     if (businessId) headers.set('X-Business-ID', businessId)
     if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
-    return fetch(url, { ...init, headers })
+    try {
+      return await fetch(url, { ...init, headers, signal: controller.signal })
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('Request timed out. The server may be waking up — please retry.')
+      }
+      throw new Error('Cannot reach the server. Check your connection or try again in a moment.')
+    } finally {
+      window.clearTimeout(timer)
+    }
   }
   let response = await request(localStorage.getItem('billbook-access-token'))
   if (response.status === 401 && !path.startsWith('/auth/')) {
@@ -127,8 +166,11 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!response.ok) {
-    const body = await response.json().catch(() => ({ error: 'Request failed' }))
-    throw new Error(body.error ?? 'Request failed')
+    const fallback = friendlyHttpError(response.status)
+    const body = await response.json().catch(() => null)
+    const message =
+      body && typeof body.error === 'string' && body.error.trim() ? body.error : fallback
+    throw new Error(message)
   }
   const contentType = response.headers.get('content-type') ?? ''
   if (contentType.includes('text/csv') || contentType.includes('application/pdf')) {
@@ -199,7 +241,16 @@ export async function fileToNormalizedJpegDataUrl(
     ctx.fillStyle = '#ffffff'
     ctx.fillRect(0, 0, width, height)
     ctx.drawImage(img, 0, 0, width, height)
-    return canvas.toDataURL('image/jpeg', 0.88)
+
+    // Guarantee output fits comfortably under backend's 512 KB binary limit.
+    const maxDataUrlLen = 640_000
+    for (const quality of [0.85, 0.72, 0.58]) {
+      const dataUrl = canvas.toDataURL('image/jpeg', quality)
+      if (dataUrl.startsWith('data:image/jpeg;base64,') && dataUrl.length <= maxDataUrlLen) {
+        return dataUrl
+      }
+    }
+    throw new Error('Image is still too large after compression. Please pick a smaller image.')
   } finally {
     URL.revokeObjectURL(objectUrl)
   }

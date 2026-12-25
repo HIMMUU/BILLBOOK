@@ -18,6 +18,7 @@ import {
 } from '../components/Icons'
 import { MetricGridSkeleton, TableSkeleton } from '../components/Skeleton'
 import { useToast } from '../lib/useToast'
+import { notifyAllDocumentsUpdated } from '../lib/pdfSync'
 import { INDIAN_STATES, api, fileToNormalizedJpegDataUrl, formatMoney } from '../lib/api'
 import type { Address, AppTab, Business, BusinessMembership, ReportSummary } from '../types'
 
@@ -217,6 +218,9 @@ export function DashboardPage({
       resetForm()
       queryClient.invalidateQueries({ queryKey: ['businesses'] })
       queryClient.invalidateQueries({ queryKey: ['business-detail', business.id] })
+      if (!wasCreate) {
+        notifyAllDocumentsUpdated()
+      }
       toast.success(
         wasCreate ? `Created "${business.name}".` : `Updated profile for "${business.name}".`,
       )

@@ -1,22 +1,17 @@
 const CHANNEL_NAME = 'billbook-pdf-sync'
 const STORAGE_KEY = 'billbook-pdf-sync-event'
+const ALL_DOCS = '*'
 
 type SyncMessage = {
   documentId: string
   updatedAt: number
 }
 
-/**
- * Notifies any open live PDF preview tabs that a document changed so they
- * immediately re-fetch and display the updated PDF.
- */
-export function notifyDocumentUpdated(documentId: string) {
-  const payload: SyncMessage = { documentId, updatedAt: Date.now() }
-
+function broadcast(message: SyncMessage) {
   if (typeof BroadcastChannel !== 'undefined') {
     try {
       const channel = new BroadcastChannel(CHANNEL_NAME)
-      channel.postMessage(payload)
+      channel.postMessage(message)
       channel.close()
     } catch {
       // Fall back to localStorage event below.
@@ -24,25 +19,42 @@ export function notifyDocumentUpdated(documentId: string) {
   }
 
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(message))
   } catch {
     // Ignore storage quota/privacy mode errors.
   }
 }
 
 /**
- * Subscribes to cross-tab updates for a specific document ID.
+ * Notifies any open live PDF preview tab for a specific document.
+ */
+export function notifyDocumentUpdated(documentId: string) {
+  broadcast({ documentId, updatedAt: Date.now() })
+}
+
+/**
+ * Notifies ALL open live PDF preview tabs (e.g. after updating company logo,
+ * stamp/signature, GSTIN, bank details, or terms & conditions).
+ */
+export function notifyAllDocumentsUpdated() {
+  broadcast({ documentId: ALL_DOCS, updatedAt: Date.now() })
+}
+
+/**
+ * Subscribes to cross-tab updates for a specific document ID (or global branding updates).
  */
 export function subscribeDocumentUpdated(
   documentId: string,
   onUpdate: (updatedAt: number) => void,
 ): () => void {
+  const matches = (target?: string) => target === documentId || target === ALL_DOCS
+
   let channel: BroadcastChannel | null = null
   if (typeof BroadcastChannel !== 'undefined') {
     try {
       channel = new BroadcastChannel(CHANNEL_NAME)
       channel.onmessage = (event: MessageEvent<SyncMessage>) => {
-        if (event.data?.documentId === documentId) {
+        if (matches(event.data?.documentId)) {
           onUpdate(event.data.updatedAt || Date.now())
         }
       }
@@ -55,7 +67,7 @@ export function subscribeDocumentUpdated(
     if (event.key !== STORAGE_KEY || !event.newValue) return
     try {
       const msg = JSON.parse(event.newValue) as SyncMessage
-      if (msg?.documentId === documentId) {
+      if (matches(msg?.documentId)) {
         onUpdate(msg.updatedAt || Date.now())
       }
     } catch {

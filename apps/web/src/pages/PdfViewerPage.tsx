@@ -13,7 +13,12 @@ async function fetchPdfBundle(documentId: string) {
     api<Blob>(`/documents/${documentId}/pdf?inline=1&t=${Date.now()}`),
     api<DocumentDetail>(`/documents/${documentId}`).catch(() => null),
   ])
-  return { blob, detail }
+  if (!blob || blob.size === 0) {
+    throw new Error('Received an empty PDF from the server. Please click Refresh.')
+  }
+  const pdfBlob =
+    blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' })
+  return { blob: pdfBlob, detail }
 }
 
 export function PdfViewerPage({ documentId }: { documentId: string }) {
@@ -178,6 +183,30 @@ export function PdfViewerPage({ documentId }: { documentId: string }) {
       </header>
 
       <main className="pdf-viewer-stage">
+        {error && blobUrl && (
+          <div
+            className="warning"
+            role="alert"
+            style={{
+              position: 'absolute',
+              top: 12,
+              left: 12,
+              right: 12,
+              zIndex: 10,
+              marginBottom: 0,
+              justifyContent: 'space-between',
+            }}
+          >
+            <span className="inline-actions">
+              <IconAlert size={16} />
+              <span>{error}</span>
+            </span>
+            <button className="text-button" type="button" onClick={() => void refreshPdf()}>
+              Retry
+            </button>
+          </div>
+        )}
+
         {loading && !blobUrl && (
           <div className="pdf-viewer-state" role="status">
             <span className="btn-spinner" style={{ width: 26, height: 26 }} aria-hidden="true" />

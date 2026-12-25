@@ -105,6 +105,43 @@ pub fn service_unavailable() -> ApiError {
 }
 
 pub fn database_error(error: sqlx::Error) -> ApiError {
+    match &error {
+        sqlx::Error::RowNotFound => return not_found("Requested record was not found"),
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => {
+            tracing::warn!(error = %error, "database temporarily unavailable");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "Database is waking up or temporarily busy. Please try again in a moment."
+                })),
+            );
+        }
+        sqlx::Error::Database(db_err) => match db_err.code().as_deref() {
+            Some("23505") => {
+                tracing::warn!(error = %error, "unique constraint violation");
+                return conflict("A record with these details already exists.");
+            }
+            Some("23503") => {
+                tracing::warn!(error = %error, "foreign key constraint violation");
+                return bad_request("A referenced record does not exist or is still in use.");
+            }
+            Some("23514") => {
+                tracing::warn!(error = %error, "check constraint violation");
+                return bad_request("Submitted values failed validation checks.");
+            }
+            Some("22P02") => {
+                tracing::warn!(error = %error, "invalid input syntax");
+                return bad_request("Invalid ID or input format.");
+            }
+            Some("22003") => {
+                tracing::warn!(error = %error, "numeric value out of range");
+                return bad_request("A numeric value is outside the supported range.");
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+
     tracing::error!(error = %error, "database request failed");
-    internal_error("Database operation failed")
+    internal_error("Something went wrong while saving your request. Please try again.")
 }

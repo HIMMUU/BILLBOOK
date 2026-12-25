@@ -188,6 +188,10 @@ async fn database_health(
     })))
 }
 
+async fn api_not_found() -> ApiError {
+    crate::error::not_found("API endpoint not found")
+}
+
 async fn request_id_middleware(mut request: Request, next: Next) -> Response {
     let header_name = HeaderName::from_static("x-request-id");
     let request_id = request
@@ -512,6 +516,7 @@ async fn main() {
         .route("/api/v1/reports/sales-summary.csv", get(reports::sales_summary_csv))
         .route("/api/v1/reports/gst-register.csv", get(reports::gst_register_csv))
         .merge(SwaggerUi::new("/docs").url("/openapi.json", ApiDoc::openapi()))
+        .fallback(api_not_found)
         .with_state(state)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn(timeout_middleware))
@@ -817,5 +822,51 @@ mod tests {
         assert_eq!(crate::helpers::normalize_pagination(None, None), (100, 0));
         assert_eq!(crate::helpers::normalize_pagination(Some(0), Some(-5)), (1, 0));
         assert_eq!(crate::helpers::normalize_pagination(Some(9999), Some(20)), (500, 20));
+    }
+
+    #[test]
+    fn pdf_handles_corrupt_logo_and_unicode_names_gracefully() {
+        let doc = PdfDocument {
+            document_type: "invoice".to_owned(),
+            document_number: "INV/2026/27/0099".to_owned(),
+            status: "finalized".to_owned(),
+            payment_status: Some("unpaid".to_owned()),
+            transaction_date: "2026-12-26".to_owned(),
+            due_date: None,
+            place_of_supply: Some("27".to_owned()),
+            source_quotation_number: None,
+            seller: PdfParty {
+                name: "श्री गणेश ट्रेडर्स एंड कंपनी लिमिटेड".to_owned(),
+                contact_name: None,
+                address_lines: vec!["मुंबई - 400001".to_owned()],
+                phone: None,
+                email: None,
+                gstin: None,
+            },
+            buyer: None,
+            bank_details: PdfBankDetails::default(),
+            // Valid JPEG header but truncated / missing EOI & SOF — must skip gracefully
+            logo_data_url: Some("data:image/jpeg;base64,/9j/4AAQ".to_owned()),
+            // Non-JPEG data URL — must skip gracefully
+            stamp_signature_data_url: Some("data:image/png;base64,iVBORw0KGgo=".to_owned()),
+            terms_and_conditions: None,
+            lines: vec![],
+            payments: vec![],
+            subtotal_minor: 1000,
+            discount_minor: 0,
+            cgst_minor: 90,
+            sgst_minor: 90,
+            igst_minor: 0,
+            tax_minor: 180,
+            grand_total_minor: 1180,
+            amount_paid_minor: 0,
+            notes: None,
+        };
+        let bytes = render_document_pdf(&doc);
+        assert!(bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(bytes.ends_with(b"%%EOF\n"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("/ImLogo"));
+        assert!(!text.contains("/ImStamp"));
     }
 }
