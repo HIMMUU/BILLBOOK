@@ -1,7 +1,19 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { EmptyState } from '../components/EmptyState'
+import {
+  IconAlert,
+  IconCheck,
+  IconDownload,
+  IconFileText,
+  IconPlus,
+  IconReceipt,
+  IconX,
+} from '../components/Icons'
 import { SetupRequired } from '../components/SetupRequired'
+import { TableSkeleton } from '../components/Skeleton'
+import { useToast } from '../lib/useToast'
 import {
   GST_RATE_OPTIONS,
   INDIAN_STATES,
@@ -70,6 +82,7 @@ export function DocumentBuilderPage({
 }) {
   const isQuotation = mode === 'quotation'
   const queryClient = useQueryClient()
+  const toast = useToast()
   const [partyId, setPartyId] = useState('')
   const [transactionDate, setTransactionDate] = useState(LOCAL_TODAY)
   const [dueDate, setDueDate] = useState('')
@@ -80,11 +93,19 @@ export function DocumentBuilderPage({
   const [lines, setLines] = useState<LineDraft[]>(() => [createCatalogLine()])
   const [idempotencyKey, setIdempotencyKey] = useState('')
   const [createdDoc, setCreatedDoc] = useState<Invoice | null>(null)
-  const [pdfError, setPdfError] = useState('')
+  const [downloadingId, setDownloadingId] = useState<string | null>(null)
   const [actionMessage, setActionMessage] = useState('')
 
-  const items = useQuery({ queryKey: ['items'], queryFn: () => api<Item[]>('/items'), enabled })
-  const parties = useQuery({ queryKey: ['parties'], queryFn: () => api<Party[]>('/parties'), enabled })
+  const items = useQuery({
+    queryKey: ['items', '', 0, 500],
+    queryFn: () => api<Item[]>('/items?limit=500&offset=0'),
+    enabled,
+  })
+  const parties = useQuery({
+    queryKey: ['parties', '', 0, 500],
+    queryFn: () => api<Party[]>('/parties?limit=500&offset=0'),
+    enabled,
+  })
   const quotations = useQuery({
     queryKey: ['quotations'],
     queryFn: () => api<Transaction[]>('/quotations'),
@@ -148,10 +169,10 @@ export function DocumentBuilderPage({
   const totalMinor = subtotalMinor + taxMinor
   const allLinesValid = calculatedLines.length > 0 && calculatedLines.every((l) => l.valid)
   const paidMinor = Math.round(Number(amountPaid || '0') * 100)
+  const balanceMinor = Math.max(totalMinor - (Number.isFinite(paidMinor) ? paidMinor : 0), 0)
 
   const resetKey = () => {
     setIdempotencyKey('')
-    setPdfError('')
     setActionMessage('')
   }
 
@@ -208,11 +229,11 @@ export function DocumentBuilderPage({
     onSuccess: (doc) => {
       setCreatedDoc(doc)
       setIdempotencyKey('')
-      setActionMessage(
-        isQuotation
-          ? `Quotation ${doc.document_number} created.`
-          : `Invoice ${doc.document_number} finalized.`,
-      )
+      const msg = isQuotation
+        ? `Quotation ${doc.document_number} created.`
+        : `Invoice ${doc.document_number} finalized.`
+      setActionMessage(msg)
+      toast.success(msg)
       queryClient.invalidateQueries({ queryKey: ['transactions'] })
       queryClient.invalidateQueries({ queryKey: ['quotations'] })
       queryClient.invalidateQueries({ queryKey: ['payments'] })
@@ -220,6 +241,7 @@ export function DocumentBuilderPage({
       queryClient.invalidateQueries({ queryKey: ['report-summary'] })
       queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
     },
+    onError: (err: Error) => toast.error(err.message),
   })
 
   const convert = useMutation({
@@ -235,22 +257,28 @@ export function DocumentBuilderPage({
       }),
     onSuccess: (invoice) => {
       setCreatedDoc(invoice)
-      setActionMessage(`Converted quotation to Invoice ${invoice.document_number}.`)
+      const msg = `Converted quotation to Invoice ${invoice.document_number}.`
+      setActionMessage(msg)
+      toast.success(msg)
       queryClient.invalidateQueries({ queryKey: ['quotations'] })
       queryClient.invalidateQueries({ queryKey: ['transactions'] })
       queryClient.invalidateQueries({ queryKey: ['inventory'] })
       queryClient.invalidateQueries({ queryKey: ['report-summary'] })
       queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
     },
+    onError: (err: Error) => toast.error(err.message),
   })
 
   const handleDownloadPdf = async (docId: string, docNumber: string | null, docType: string) => {
-    setPdfError('')
+    setDownloadingId(docId)
     try {
       const safe = (docNumber ?? docId).replace(/[^A-Za-z0-9-]/g, '_')
       await downloadFile(`/documents/${docId}/pdf`, `${docType}-${safe}.pdf`)
+      toast.success(`Downloaded PDF for ${docNumber ?? docType}.`)
     } catch (error) {
-      setPdfError(error instanceof Error ? error.message : 'Failed to download PDF')
+      toast.error(error instanceof Error ? error.message : 'Failed to download PDF')
+    } finally {
+      setDownloadingId(null)
     }
   }
 
@@ -262,371 +290,47 @@ export function DocumentBuilderPage({
     create.mutate(key)
   }
 
+  const submitDisabled =
+    create.isPending ||
+    !allLinesValid ||
+    totalMinor <= 0 ||
+    (!isQuotation && (!Number.isFinite(paidMinor) || paidMinor > totalMinor))
+
   if (!enabled) return <SetupRequired />
+
   return (
     <section className="page">
-      <h1>{isQuotation ? 'Quotations' : 'Create Tax Invoice'}</h1>
-      <form className="panel" onSubmit={submit}>
-        <div className="form-grid">
-          <label>
-            Customer
-            <select
-              value={partyId}
-              onChange={(event) => {
-                setPartyId(event.target.value)
-                resetKey()
-              }}
-            >
-              <option value="">Walk-in customer</option>
-              {customers.map((customer) => (
-                <option key={customer.id} value={customer.id}>
-                  {customer.name}
-                  {customer.contact_name ? ` (${customer.contact_name})` : ''}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            {isQuotation ? 'Quotation date' : 'Invoice date'}
-            <input
-              type="date"
-              value={transactionDate}
-              onChange={(event) => {
-                setTransactionDate(event.target.value)
-                resetKey()
-              }}
-              required
-            />
-          </label>
-          <label>
-            {isQuotation ? 'Valid until (optional)' : 'Due date (optional)'}
-            <input
-              type="date"
-              value={dueDate}
-              onChange={(event) => {
-                setDueDate(event.target.value)
-                resetKey()
-              }}
-            />
-          </label>
-          <label>
-            Place of supply (GST state)
-            <select
-              value={placeOfSupply || derivedPartyState}
-              onChange={(event) => {
-                setPlaceOfSupply(event.target.value)
-                resetKey()
-              }}
-            >
-              <option value="">Same as business state</option>
-              {INDIAN_STATES.map((state) => (
-                <option key={state.code} value={state.code}>
-                  {state.name} ({state.code})
-                </option>
-              ))}
-            </select>
-          </label>
-          {!isQuotation && (
-            <>
-              <label>
-                Paid now (₹)
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={amountPaid}
-                  onChange={(event) => {
-                    setAmountPaid(event.target.value)
-                    resetKey()
-                  }}
-                />
-              </label>
-              <label>
-                Payment mode
-                <select
-                  value={paymentMode}
-                  onChange={(event) => {
-                    setPaymentMode(event.target.value)
-                    resetKey()
-                  }}
-                >
-                  {PAYMENT_MODES.map((m) => (
-                    <option key={m.value} value={m.value}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </>
-          )}
+      <div className="page-header">
+        <div className="page-header-copy">
+          <h1>{isQuotation ? 'Quotations' : 'Create Tax Invoice'}</h1>
+          <p className="page-subtitle">
+            {isQuotation
+              ? 'Draft quotations with catalog or custom items, export branded PDFs, and convert to invoices in one click.'
+              : 'Issue GST-compliant invoices with live tax splits, partial payment capture, and instant A4 PDF export.'}
+          </p>
         </div>
-
-        {selectedParty && (
-          <div className="selected-party-card">
-            <strong>{selectedParty.name}</strong>
-            {selectedParty.contact_name && <span> · Attn: {selectedParty.contact_name}</span>}
-            {selectedParty.phone && <span> · {selectedParty.phone}</span>}
-            {selectedParty.email && <span> · {selectedParty.email}</span>}
-            {selectedParty.gstin && <span> · GSTIN: {selectedParty.gstin}</span>}
-            {selectedParty.billing_address && (
-              <div className="muted">
-                {[
-                  selectedParty.billing_address.line1,
-                  selectedParty.billing_address.line2,
-                  selectedParty.billing_address.state,
-                  selectedParty.billing_address.pincode,
-                ]
-                  .filter(Boolean)
-                  .join(', ')}
-              </div>
-            )}
-          </div>
-        )}
-
-        <div className="document-lines">
-          {calculatedLines.map((line, index) => (
-            <div className="doc-line-card" key={line.key}>
-              <div className="doc-line-header">
-                <strong>
-                  #{index + 1} {line.isCustom ? 'Custom Product' : 'Catalog Product'}
-                </strong>
-                <div className="inline-actions">
-                  <button
-                    className="text-button"
-                    type="button"
-                    onClick={() =>
-                      updateLine(line.key, {
-                        isCustom: !line.isCustom,
-                        itemId: '',
-                      })
-                    }
-                  >
-                    {line.isCustom ? 'Pick from catalog' : 'Switch to custom'}
-                  </button>
-                  <button
-                    className="text-button"
-                    type="button"
-                    disabled={lines.length === 1}
-                    onClick={() => {
-                      setLines((current) => current.filter((entry) => entry.key !== line.key))
-                      resetKey()
-                    }}
-                  >
-                    Remove
-                  </button>
-                </div>
-              </div>
-              <div className="form-grid">
-                {line.isCustom ? (
-                  <label>
-                    Product name
-                    <input
-                      placeholder="Custom product / service name"
-                      value={line.itemName}
-                      onChange={(event) => updateLine(line.key, { itemName: event.target.value })}
-                      required
-                    />
-                  </label>
-                ) : (
-                  <label>
-                    Select product
-                    <select
-                      value={line.itemId}
-                      onChange={(event) => handleSelectCatalogItem(line.key, event.target.value)}
-                      required
-                    >
-                      <option value="">Choose a product</option>
-                      {(items.data ?? []).map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.name} · {formatMoney(item.sale_price_minor)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                <label>
-                  HSN / SAC code
-                  <input
-                    placeholder="e.g. 8471"
-                    value={line.hsnSac}
-                    onChange={(event) => updateLine(line.key, { hsnSac: event.target.value })}
-                  />
-                </label>
-                <label>
-                  Unit
-                  <input
-                    placeholder="pcs, kg, box"
-                    value={line.unit}
-                    onChange={(event) => updateLine(line.key, { unit: event.target.value })}
-                    required
-                  />
-                </label>
-                <label>
-                  Rate / Price (₹)
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={line.unitPrice}
-                    onChange={(event) => updateLine(line.key, { unitPrice: event.target.value })}
-                    required
-                  />
-                </label>
-                <label>
-                  Quantity
-                  <input
-                    type="number"
-                    min="0.001"
-                    step="0.001"
-                    value={line.quantity}
-                    onChange={(event) => updateLine(line.key, { quantity: event.target.value })}
-                    required
-                  />
-                </label>
-                <label>
-                  Discount (₹)
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={line.discount}
-                    onChange={(event) => updateLine(line.key, { discount: event.target.value })}
-                  />
-                </label>
-                <label>
-                  GST %
-                  <select
-                    value={GST_RATE_OPTIONS.some((o) => o.value === line.gstRate) ? line.gstRate : 'custom'}
-                    onChange={(event) => {
-                      if (event.target.value !== 'custom') {
-                        updateLine(line.key, { gstRate: event.target.value })
-                      }
-                    }}
-                  >
-                    {GST_RATE_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                    {!GST_RATE_OPTIONS.some((o) => o.value === line.gstRate) && (
-                      <option value="custom">Custom ({line.gstRate}%)</option>
-                    )}
-                  </select>
-                </label>
-                <label>
-                  Custom GST (%)
-                  <input
-                    type="number"
-                    min="0"
-                    max="100"
-                    step="0.01"
-                    value={line.gstRate}
-                    onChange={(event) => updateLine(line.key, { gstRate: event.target.value })}
-                  />
-                </label>
-                <div className="line-total-box">
-                  <small className="muted">Line total (incl. GST)</small>
-                  <strong>{formatMoney(line.totalMinor)}</strong>
-                </div>
-              </div>
-              <label className="full-width-field">
-                Product detail (4–5 line short summary printed on PDF)
-                <textarea
-                  rows={3}
-                  placeholder="Short product summary shown under the product name on the PDF..."
-                  value={line.description}
-                  onChange={(event) => updateLine(line.key, { description: event.target.value })}
-                />
-              </label>
-            </div>
-          ))}
-          <div className="inline-actions">
-            <button
-              className="text-button"
-              type="button"
-              onClick={() => {
-                setLines((current) => [...current, createCatalogLine()])
-                resetKey()
-              }}
-            >
-              + Add catalog product
-            </button>
-            <button
-              className="text-button"
-              type="button"
-              onClick={() => {
-                setLines((current) => [...current, createCustomLine()])
-                resetKey()
-              }}
-            >
-              + Add custom item
-            </button>
-          </div>
-        </div>
-
-        <label className="full-width-field">
-          Notes / Terms (optional)
-          <textarea
-            rows={2}
-            placeholder="Payment terms, delivery timeline, or validity note..."
-            value={notes}
-            onChange={(event) => {
-              setNotes(event.target.value)
-              resetKey()
-            }}
-          />
-        </label>
-
-        <div className="totals-summary">
-          <div>
-            <span>Taxable subtotal:</span> <strong>{formatMoney(subtotalMinor)}</strong>
-          </div>
-          {isInterState ? (
-            <div>
-              <span>IGST (inter-state):</span> <strong>{formatMoney(igstMinor)}</strong>
-            </div>
-          ) : (
-            <>
-              <div>
-                <span>CGST:</span> <strong>{formatMoney(cgstMinor)}</strong>
-              </div>
-              <div>
-                <span>SGST:</span> <strong>{formatMoney(sgstMinor)}</strong>
-              </div>
-            </>
-          )}
-          <div className="grand-total-row">
-            <span>Grand total:</span> <strong>{formatMoney(totalMinor)}</strong>
-          </div>
-        </div>
-
-        {!isQuotation && paidMinor > totalMinor && (
-          <p className="error">Paid amount cannot exceed the invoice total.</p>
-        )}
-        {create.isError && <p className="error">{create.error.message}</p>}
-        {convert.isError && <p className="error">{convert.error.message}</p>}
-        {pdfError && <p className="error">{pdfError}</p>}
-
-        <button
-          className="primary"
-          type="submit"
-          disabled={
-            create.isPending ||
-            !allLinesValid ||
-            totalMinor <= 0 ||
-            (!isQuotation && (!Number.isFinite(paidMinor) || paidMinor > totalMinor))
-          }
-        >
-          {isQuotation ? 'Create quotation' : 'Finalize invoice'}
-        </button>
-      </form>
+        <span className={`gst-mode-badge ${isInterState ? '' : 'intra'}`}>
+          {isInterState ? 'Inter-state · IGST' : 'Intra-state · CGST + SGST'}
+        </span>
+      </div>
 
       {createdDoc && (
-        <article className="panel success-card">
-          <p role="status">
-            <strong>{actionMessage || `Saved ${createdDoc.document_number}`}</strong>
-          </p>
-          <p>
+        <article className="panel success-card" role="status">
+          <div className="panel-header" style={{ marginBottom: 8 }}>
+            <h2 className="inline-actions" style={{ margin: 0, color: 'var(--brand-800)' }}>
+              <IconCheck size={18} />
+              <span>{actionMessage || `Saved ${createdDoc.document_number}`}</span>
+            </h2>
+            <button
+              className="ghost-btn"
+              type="button"
+              onClick={() => setCreatedDoc(null)}
+              aria-label="Dismiss confirmation"
+            >
+              <IconX size={16} />
+            </button>
+          </div>
+          <p className="muted" style={{ marginBottom: 14 }}>
             Taxable: {formatMoney(createdDoc.subtotal_minor)} ·{' '}
             {createdDoc.igst_minor > 0
               ? `IGST: ${formatMoney(createdDoc.igst_minor)}`
@@ -637,6 +341,7 @@ export function DocumentBuilderPage({
             <button
               className="primary"
               type="button"
+              disabled={downloadingId === createdDoc.id}
               onClick={() =>
                 handleDownloadPdf(
                   createdDoc.id,
@@ -645,11 +350,16 @@ export function DocumentBuilderPage({
                 )
               }
             >
+              {downloadingId === createdDoc.id ? (
+                <span className="btn-spinner" aria-hidden="true" />
+              ) : (
+                <IconDownload size={15} />
+              )}
               Download PDF
             </button>
             {isQuotation && createdDoc.status !== 'finalized' && createdDoc.status !== 'converted' && (
               <button
-                className="text-button"
+                className="secondary-btn"
                 type="button"
                 disabled={convert.isPending}
                 onClick={() => convert.mutate(createdDoc.id)}
@@ -661,73 +371,517 @@ export function DocumentBuilderPage({
         </article>
       )}
 
-      {isQuotation && (
-        <section>
-          <h2>Saved quotations</h2>
-          {quotations.isError && <p className="error">{quotations.error.message}</p>}
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Quotation #</th>
-                  <th>Date</th>
-                  <th>Customer</th>
-                  <th>Amount</th>
-                  <th>CGST</th>
-                  <th>SGST</th>
-                  <th>IGST</th>
-                  <th>Total</th>
-                  <th>Status</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {quotations.data?.map((q) => (
-                  <tr key={q.id}>
-                    <td>{q.document_number ?? 'Quotation'}</td>
-                    <td>{q.transaction_date}</td>
-                    <td>{q.party_name ?? 'Walk-in'}</td>
-                    <td>{formatMoney(q.subtotal_minor)}</td>
-                    <td>{formatMoney(q.cgst_minor)}</td>
-                    <td>{formatMoney(q.sgst_minor)}</td>
-                    <td>{formatMoney(q.igst_minor)}</td>
-                    <td>{formatMoney(q.grand_total_minor)}</td>
-                    <td>
-                      <span
-                        className={`status-pill ${q.status === 'converted' ? 'status-paid' : 'status-partial'}`}
-                      >
-                        {q.status}
-                      </span>
-                    </td>
-                    <td>
+      <form className="builder-layout" onSubmit={submit}>
+        <div>
+          <div className="panel">
+            <h2>Customer &amp; Document Details</h2>
+            <div className="form-grid">
+              <label>
+                Customer
+                <select
+                  value={partyId}
+                  onChange={(event) => {
+                    setPartyId(event.target.value)
+                    resetKey()
+                  }}
+                >
+                  <option value="">Walk-in customer</option>
+                  {customers.map((customer) => (
+                    <option key={customer.id} value={customer.id}>
+                      {customer.name}
+                      {customer.contact_name ? ` (${customer.contact_name})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                {isQuotation ? 'Quotation date' : 'Invoice date'}
+                <input
+                  type="date"
+                  value={transactionDate}
+                  onChange={(event) => {
+                    setTransactionDate(event.target.value)
+                    resetKey()
+                  }}
+                  required
+                />
+              </label>
+              <label>
+                {isQuotation ? 'Valid until (optional)' : 'Due date (optional)'}
+                <input
+                  type="date"
+                  value={dueDate}
+                  onChange={(event) => {
+                    setDueDate(event.target.value)
+                    resetKey()
+                  }}
+                />
+              </label>
+              <label>
+                Place of supply (GST state)
+                <select
+                  value={placeOfSupply || derivedPartyState}
+                  onChange={(event) => {
+                    setPlaceOfSupply(event.target.value)
+                    resetKey()
+                  }}
+                >
+                  <option value="">Same as business state</option>
+                  {INDIAN_STATES.map((state) => (
+                    <option key={state.code} value={state.code}>
+                      {state.name} ({state.code})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {!isQuotation && (
+                <>
+                  <label>
+                    Paid now (₹)
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={amountPaid}
+                      onChange={(event) => {
+                        setAmountPaid(event.target.value)
+                        resetKey()
+                      }}
+                    />
+                  </label>
+                  <label>
+                    Payment mode
+                    <select
+                      value={paymentMode}
+                      onChange={(event) => {
+                        setPaymentMode(event.target.value)
+                        resetKey()
+                      }}
+                    >
+                      {PAYMENT_MODES.map((m) => (
+                        <option key={m.value} value={m.value}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </>
+              )}
+            </div>
+
+            {selectedParty && (
+              <div className="selected-party-card">
+                <strong>{selectedParty.name}</strong>
+                {selectedParty.contact_name && (
+                  <span> · Attn: {selectedParty.contact_name}</span>
+                )}
+                {selectedParty.phone && <span> · {selectedParty.phone}</span>}
+                {selectedParty.email && <span> · {selectedParty.email}</span>}
+                {selectedParty.gstin && (
+                  <span className="mono"> · GSTIN: {selectedParty.gstin}</span>
+                )}
+                {selectedParty.billing_address && (
+                  <div className="muted" style={{ marginTop: 4 }}>
+                    {[
+                      selectedParty.billing_address.line1,
+                      selectedParty.billing_address.line2,
+                      selectedParty.billing_address.state,
+                      selectedParty.billing_address.pincode,
+                    ]
+                      .filter(Boolean)
+                      .join(', ')}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="panel">
+            <div className="panel-header">
+              <h2>Line Items ({calculatedLines.length})</h2>
+              <div className="inline-actions">
+                <button
+                  className="secondary-btn"
+                  type="button"
+                  onClick={() => {
+                    setLines((current) => [...current, createCatalogLine()])
+                    resetKey()
+                  }}
+                >
+                  <IconPlus size={15} /> Catalog item
+                </button>
+                <button
+                  className="secondary-btn"
+                  type="button"
+                  onClick={() => {
+                    setLines((current) => [...current, createCustomLine()])
+                    resetKey()
+                  }}
+                >
+                  <IconPlus size={15} /> Custom item
+                </button>
+              </div>
+            </div>
+
+            <div className="document-lines">
+              {calculatedLines.map((line, index) => (
+                <div className="doc-line-card" key={line.key}>
+                  <div className="doc-line-header">
+                    <strong>
+                      #{index + 1} · {line.isCustom ? 'Custom item' : 'Catalog product'}
+                    </strong>
+                    <div className="inline-actions">
                       <button
                         className="text-button"
                         type="button"
-                        onClick={() => handleDownloadPdf(q.id, q.document_number, 'quotation')}
+                        onClick={() =>
+                          updateLine(line.key, {
+                            isCustom: !line.isCustom,
+                            itemId: '',
+                          })
+                        }
                       >
-                        PDF
+                        {line.isCustom ? 'Switch to catalog' : 'Switch to custom'}
                       </button>
-                      {q.status !== 'converted' && (
-                        <button
-                          className="text-button"
-                          type="button"
-                          disabled={convert.isPending}
-                          onClick={() => convert.mutate(q.id)}
+                      <button
+                        className="danger-text-btn"
+                        type="button"
+                        disabled={lines.length === 1}
+                        onClick={() => {
+                          setLines((current) => current.filter((entry) => entry.key !== line.key))
+                          resetKey()
+                        }}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                  <div className="form-grid">
+                    {line.isCustom ? (
+                      <label>
+                        Product name
+                        <input
+                          placeholder="Custom product / service name"
+                          value={line.itemName}
+                          onChange={(event) =>
+                            updateLine(line.key, { itemName: event.target.value })
+                          }
+                          required
+                        />
+                      </label>
+                    ) : (
+                      <label>
+                        Select product
+                        <select
+                          value={line.itemId}
+                          onChange={(event) => handleSelectCatalogItem(line.key, event.target.value)}
+                          required
                         >
-                          Convert to invoice
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-                {quotations.data?.length === 0 && (
-                  <tr>
-                    <td colSpan={10}>No quotations created yet.</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+                          <option value="">Choose a product</option>
+                          {(items.data ?? []).map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {item.name} · {formatMoney(item.sale_price_minor)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <label>
+                      HSN / SAC
+                      <input
+                        placeholder="e.g. 8471"
+                        value={line.hsnSac}
+                        onChange={(event) => updateLine(line.key, { hsnSac: event.target.value })}
+                      />
+                    </label>
+                    <label>
+                      Unit
+                      <input
+                        placeholder="pcs, kg, box"
+                        value={line.unit}
+                        onChange={(event) => updateLine(line.key, { unit: event.target.value })}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Rate (₹)
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={line.unitPrice}
+                        onChange={(event) =>
+                          updateLine(line.key, { unitPrice: event.target.value })
+                        }
+                        required
+                      />
+                    </label>
+                    <label>
+                      Quantity
+                      <input
+                        type="number"
+                        min="0.001"
+                        step="0.001"
+                        value={line.quantity}
+                        onChange={(event) => updateLine(line.key, { quantity: event.target.value })}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Discount (₹)
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={line.discount}
+                        onChange={(event) => updateLine(line.key, { discount: event.target.value })}
+                      />
+                    </label>
+                    <label>
+                      GST %
+                      <select
+                        value={
+                          GST_RATE_OPTIONS.some((o) => o.value === line.gstRate)
+                            ? line.gstRate
+                            : 'custom'
+                        }
+                        onChange={(event) => {
+                          if (event.target.value !== 'custom') {
+                            updateLine(line.key, { gstRate: event.target.value })
+                          }
+                        }}
+                      >
+                        {GST_RATE_OPTIONS.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                        {!GST_RATE_OPTIONS.some((o) => o.value === line.gstRate) && (
+                          <option value="custom">Custom ({line.gstRate}%)</option>
+                        )}
+                      </select>
+                    </label>
+                    <label>
+                      Custom GST (%)
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.01"
+                        value={line.gstRate}
+                        onChange={(event) => updateLine(line.key, { gstRate: event.target.value })}
+                      />
+                    </label>
+                    <div className="line-total-box">
+                      <small className="muted">Line total (incl. GST)</small>
+                      <strong style={{ fontSize: 16 }}>{formatMoney(line.totalMinor)}</strong>
+                    </div>
+                  </div>
+                  <label className="full-width-field" style={{ marginBottom: 0 }}>
+                    Product detail (4–5 line summary printed on PDF)
+                    <textarea
+                      rows={3}
+                      placeholder="Short product summary shown under the product name on the PDF…"
+                      value={line.description}
+                      onChange={(event) =>
+                        updateLine(line.key, { description: event.target.value })
+                      }
+                    />
+                  </label>
+                </div>
+              ))}
+            </div>
+
+            <label className="full-width-field" style={{ marginBottom: 0 }}>
+              Notes / Extra remarks (optional)
+              <textarea
+                rows={2}
+                placeholder="Delivery timeline, validity note, or customer PO reference…"
+                value={notes}
+                onChange={(event) => {
+                  setNotes(event.target.value)
+                  resetKey()
+                }}
+              />
+            </label>
           </div>
+        </div>
+
+        <aside className="builder-summary-rail" aria-label="Document summary">
+          <h2 style={{ margin: 0, fontSize: 16 }}>
+            {isQuotation ? 'Quotation summary' : 'Invoice summary'}
+          </h2>
+          <span className={`gst-mode-badge ${isInterState ? '' : 'intra'}`}>
+            {isInterState ? 'IGST (Inter-state)' : 'CGST + SGST (Intra-state)'}
+          </span>
+          <div className="totals-list">
+            <div className="totals-row">
+              <span>Taxable subtotal</span>
+              <strong>{formatMoney(subtotalMinor)}</strong>
+            </div>
+            {isInterState ? (
+              <div className="totals-row">
+                <span>IGST</span>
+                <strong>{formatMoney(igstMinor)}</strong>
+              </div>
+            ) : (
+              <>
+                <div className="totals-row">
+                  <span>CGST</span>
+                  <strong>{formatMoney(cgstMinor)}</strong>
+                </div>
+                <div className="totals-row">
+                  <span>SGST</span>
+                  <strong>{formatMoney(sgstMinor)}</strong>
+                </div>
+              </>
+            )}
+            <div className="totals-row grand-total-row">
+              <span>Grand total</span>
+              <strong>{formatMoney(totalMinor)}</strong>
+            </div>
+            {!isQuotation && (
+              <>
+                <div className="totals-row">
+                  <span>Paid now</span>
+                  <strong>
+                    {Number.isFinite(paidMinor) ? formatMoney(paidMinor) : formatMoney(0)}
+                  </strong>
+                </div>
+                <div className="totals-row">
+                  <span>Balance due</span>
+                  <strong>{formatMoney(balanceMinor)}</strong>
+                </div>
+              </>
+            )}
+          </div>
+
+          {!isQuotation && totalMinor > 0 && (
+            <button
+              className="secondary-btn"
+              type="button"
+              onClick={() => {
+                setAmountPaid((totalMinor / 100).toFixed(2))
+                resetKey()
+              }}
+            >
+              Mark fully paid
+            </button>
+          )}
+
+          {!isQuotation && paidMinor > totalMinor && (
+            <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
+              <IconAlert size={15} />
+              <span>Paid amount exceeds total.</span>
+            </div>
+          )}
+
+          {create.isError && (
+            <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
+              <IconAlert size={15} />
+              <span>{create.error.message}</span>
+            </div>
+          )}
+
+          <button className="primary" type="submit" disabled={submitDisabled}>
+            {create.isPending ? (
+              <span className="btn-spinner" aria-hidden="true" />
+            ) : isQuotation ? (
+              <IconFileText size={16} />
+            ) : (
+              <IconReceipt size={16} />
+            )}
+            {isQuotation ? 'Create quotation' : 'Finalize invoice'}
+          </button>
+        </aside>
+      </form>
+
+      {isQuotation && (
+        <section style={{ marginTop: 28 }}>
+          <h2>Saved quotations</h2>
+          {quotations.isError && (
+            <div className="error-banner" role="alert">
+              <IconAlert size={16} />
+              <span>{quotations.error.message}</span>
+            </div>
+          )}
+          {quotations.isLoading ? (
+            <TableSkeleton rows={4} cols={7} />
+          ) : (
+            <div className="table-card">
+              {(quotations.data ?? []).length === 0 ? (
+                <EmptyState
+                  icon={<IconFileText size={22} />}
+                  title="No quotations saved yet"
+                  description="Create your first quotation above to send a PDF or convert it into an invoice later."
+                />
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Quotation #</th>
+                        <th>Date</th>
+                        <th>Customer</th>
+                        <th className="num">Taxable</th>
+                        <th className="num">GST</th>
+                        <th className="num">Total</th>
+                        <th>Status</th>
+                        <th style={{ textAlign: 'right' }}>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {quotations.data?.map((q) => (
+                        <tr key={q.id}>
+                          <td className="mono">
+                            <strong>{q.document_number ?? 'Quotation'}</strong>
+                          </td>
+                          <td className="mono">{q.transaction_date}</td>
+                          <td>{q.party_name ?? 'Walk-in'}</td>
+                          <td className="num">{formatMoney(q.subtotal_minor)}</td>
+                          <td className="num">{formatMoney(q.tax_minor)}</td>
+                          <td className="num">
+                            <strong>{formatMoney(q.grand_total_minor)}</strong>
+                          </td>
+                          <td>
+                            <span
+                              className={`status-pill ${q.status === 'converted' ? 'status-paid' : 'status-draft'}`}
+                            >
+                              {q.status}
+                            </span>
+                          </td>
+                          <td style={{ textAlign: 'right' }}>
+                            <div className="table-actions">
+                              <button
+                                className="text-button"
+                                type="button"
+                                disabled={downloadingId === q.id}
+                                onClick={() =>
+                                  handleDownloadPdf(q.id, q.document_number, 'quotation')
+                                }
+                              >
+                                <IconDownload size={14} /> PDF
+                              </button>
+                              {q.status !== 'converted' && (
+                                <button
+                                  className="text-button"
+                                  type="button"
+                                  disabled={convert.isPending}
+                                  onClick={() => convert.mutate(q.id)}
+                                >
+                                  Convert
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
         </section>
       )}
     </section>

@@ -1,7 +1,19 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { EmptyState } from '../components/EmptyState'
+import {
+  IconAlert,
+  IconDownload,
+  IconList,
+  IconSearch,
+  IconWallet,
+  IconX,
+} from '../components/Icons'
+import { Pagination } from '../components/Pagination'
 import { SetupRequired } from '../components/SetupRequired'
+import { TableSkeleton } from '../components/Skeleton'
+import { useToast } from '../lib/useToast'
 import {
   LOCAL_TODAY,
   PAYMENT_MODES,
@@ -13,13 +25,23 @@ import {
 import { useDebouncedValue } from '../lib/useDebouncedValue'
 import type { Invoice, PaymentResponse, Transaction } from '../types'
 
+function buildTxPath(queryString: string, page: number, pageSize: number) {
+  const params = new URLSearchParams(queryString)
+  params.set('limit', String(pageSize))
+  params.set('offset', String(page * pageSize))
+  return `/transactions?${params.toString()}`
+}
+
 export function TransactionsPage({ enabled }: { enabled: boolean }) {
   const queryClient = useQueryClient()
+  const toast = useToast()
   const [search, setSearch] = useState('')
   const debouncedSearch = useDebouncedValue(search, 250)
   const [documentType, setDocumentType] = useState('')
   const [paymentStatus, setPaymentStatus] = useState('')
-  const [pdfError, setPdfError] = useState('')
+  const [page, setPage] = useState(0)
+  const [pageSize, setPageSize] = useState(20)
+  const [downloadingId, setDownloadingId] = useState<string | null>(null)
   const [payingTx, setPayingTx] = useState<Transaction | null>(null)
   const [payAmount, setPayAmount] = useState('')
   const [payMode, setPayMode] = useState('upi')
@@ -31,13 +53,21 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
   if (documentType) params.set('document_type', documentType)
   if (paymentStatus) params.set('payment_status', paymentStatus)
   const queryString = params.toString()
+  const hasFilters = Boolean(search.trim() || documentType || paymentStatus)
 
   const transactions = useQuery({
-    queryKey: ['transactions', queryString],
-    queryFn: () =>
-      api<Transaction[]>(queryString ? `/transactions?${queryString}` : '/transactions'),
+    queryKey: ['transactions', queryString, page, pageSize],
+    queryFn: () => api<Transaction[]>(buildTxPath(queryString, page, pageSize)),
+    placeholderData: keepPreviousData,
     enabled,
   })
+
+  const prefetchNext = () => {
+    queryClient.prefetchQuery({
+      queryKey: ['transactions', queryString, page + 1, pageSize],
+      queryFn: () => api<Transaction[]>(buildTxPath(queryString, page + 1, pageSize)),
+    })
+  }
 
   const convert = useMutation({
     mutationFn: (quotationId: string) =>
@@ -50,19 +80,21 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
           payment_mode: 'cash',
         }),
       }),
-    onSuccess: () => {
+    onSuccess: (invoice) => {
       queryClient.invalidateQueries({ queryKey: ['transactions'] })
       queryClient.invalidateQueries({ queryKey: ['quotations'] })
       queryClient.invalidateQueries({ queryKey: ['inventory'] })
       queryClient.invalidateQueries({ queryKey: ['report-summary'] })
       queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
+      toast.success(`Converted to Invoice ${invoice.document_number}.`)
     },
+    onError: (err: Error) => toast.error(err.message),
   })
 
   const recordPayment = useMutation({
     mutationFn: () => {
       if (!payingTx || !payingTx.party_id) {
-        throw new Error('Only customer-linked invoices can record allocated payments here.')
+        throw new Error('Only party-linked documents can record allocated payments here.')
       }
       const amountMinor = Math.round(Number(payAmount) * 100)
       return api<PaymentResponse>('/payments', {
@@ -79,7 +111,8 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
         }),
       })
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
+      const docNum = payingTx?.document_number ?? 'document'
       setPayingTx(null)
       setPayAmount('')
       setPayRef('')
@@ -88,7 +121,9 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
       queryClient.invalidateQueries({ queryKey: ['sales-summary'] })
       queryClient.invalidateQueries({ queryKey: ['report-summary'] })
       queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
+      toast.success(`Recorded ${formatMoney(res.amount_minor)} against ${docNum}.`)
     },
+    onError: (err: Error) => toast.error(err.message),
   })
 
   const openPaymentPanel = (tx: Transaction) => {
@@ -100,31 +135,69 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
   }
 
   const handleDownloadPdf = async (tx: Transaction) => {
-    setPdfError('')
+    setDownloadingId(tx.id)
     try {
       const safe = (tx.document_number ?? tx.id).replace(/[^A-Za-z0-9-]/g, '_')
       await downloadFile(`/documents/${tx.id}/pdf`, `${tx.document_type}-${safe}.pdf`)
+      toast.success(`Downloaded PDF for ${tx.document_number ?? tx.document_type}.`)
     } catch (error) {
-      setPdfError(error instanceof Error ? error.message : 'Failed to download PDF')
+      toast.error(error instanceof Error ? error.message : 'Failed to download PDF')
+    } finally {
+      setDownloadingId(null)
     }
   }
 
   if (!enabled) return <SetupRequired />
+  const rows = transactions.data ?? []
+
   return (
     <section className="page">
-      <h1>Transactions</h1>
-      <div className="panel form-grid">
-        <label>
-          Search
-          <input
-            placeholder="Document number or party"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
-        </label>
-        <label>
-          Document type
-          <select value={documentType} onChange={(event) => setDocumentType(event.target.value)}>
+      <div className="page-header">
+        <div className="page-header-copy">
+          <h1>Transactions</h1>
+          <p className="page-subtitle">
+            Browse invoices, quotations, purchases, and returns — download PDFs or record partial
+            payments inline.
+          </p>
+        </div>
+      </div>
+
+      <div className="panel" style={{ padding: 16 }}>
+        <div className="panel-toolbar" style={{ marginBottom: 0 }}>
+          <div className="search-field">
+            <IconSearch size={16} />
+            <input
+              aria-label="Search transactions"
+              placeholder="Search document number or party…"
+              value={search}
+              onChange={(event) => {
+                setSearch(event.target.value)
+                setPage(0)
+              }}
+            />
+            {search && (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="Clear search"
+                onClick={() => {
+                  setSearch('')
+                  setPage(0)
+                }}
+              >
+                <IconX size={14} />
+              </button>
+            )}
+          </div>
+          <select
+            aria-label="Filter by document type"
+            style={{ width: 'auto', minWidth: 160 }}
+            value={documentType}
+            onChange={(event) => {
+              setDocumentType(event.target.value)
+              setPage(0)
+            }}
+          >
             <option value="">All types</option>
             <option value="invoice">Sales invoice</option>
             <option value="quotation">Quotation</option>
@@ -132,12 +205,14 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
             <option value="sales_return">Sales credit note</option>
             <option value="purchase_return">Purchase return</option>
           </select>
-        </label>
-        <label>
-          Status
           <select
+            aria-label="Filter by status"
+            style={{ width: 'auto', minWidth: 160 }}
             value={paymentStatus}
-            onChange={(event) => setPaymentStatus(event.target.value)}
+            onChange={(event) => {
+              setPaymentStatus(event.target.value)
+              setPage(0)
+            }}
           >
             <option value="">All statuses</option>
             <option value="unpaid">Unpaid</option>
@@ -146,10 +221,24 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
             <option value="overdue">Overdue</option>
             <option value="settled">Settled</option>
             <option value="returned">Returned</option>
-            <option value="draft">Draft (quotation)</option>
-            <option value="converted">Converted (quotation)</option>
+            <option value="draft">Draft</option>
+            <option value="converted">Converted</option>
           </select>
-        </label>
+          {hasFilters && (
+            <button
+              className="ghost-btn"
+              type="button"
+              onClick={() => {
+                setSearch('')
+                setDocumentType('')
+                setPaymentStatus('')
+                setPage(0)
+              }}
+            >
+              Clear
+            </button>
+          )}
+        </div>
       </div>
 
       {payingTx && (
@@ -160,9 +249,17 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
             recordPayment.mutate()
           }}
         >
-          <h2>Record payment (full or partial) — {payingTx.document_number}</h2>
-          <p className="muted">
-            Party: {payingTx.party_name ?? 'Walk-in'} · Total:{' '}
+          <div className="panel-header">
+            <h2 className="inline-actions" style={{ margin: 0 }}>
+              <IconWallet size={17} />
+              <span>Record payment — {payingTx.document_number}</span>
+            </h2>
+            <button className="ghost-btn" type="button" onClick={() => setPayingTx(null)}>
+              <IconX size={16} /> Close
+            </button>
+          </div>
+          <p className="muted" style={{ marginBottom: 14 }}>
+            Party: <strong>{payingTx.party_name ?? 'Walk-in'}</strong> · Total:{' '}
             {formatMoney(payingTx.grand_total_minor)} · Paid:{' '}
             {formatMoney(payingTx.amount_paid_minor)} · Balance due:{' '}
             <strong>{formatMoney(outstandingMinor(payingTx))}</strong>
@@ -208,105 +305,162 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
               />
             </label>
           </div>
+          <div className="inline-actions" style={{ marginBottom: 12 }}>
+            <button
+              className="secondary-btn"
+              type="button"
+              onClick={() => setPayAmount((outstandingMinor(payingTx) / 100).toFixed(2))}
+            >
+              Full balance
+            </button>
+            <button
+              className="secondary-btn"
+              type="button"
+              onClick={() => setPayAmount((outstandingMinor(payingTx) / 200).toFixed(2))}
+            >
+              50% partial
+            </button>
+          </div>
           {recordPayment.isError && <p className="error">{recordPayment.error.message}</p>}
           <div className="inline-actions">
             <button className="primary" type="submit" disabled={recordPayment.isPending}>
+              {recordPayment.isPending && <span className="btn-spinner" aria-hidden="true" />}
               Save payment
             </button>
-            <button className="text-button" type="button" onClick={() => setPayingTx(null)}>
+            <button className="secondary-btn" type="button" onClick={() => setPayingTx(null)}>
               Cancel
             </button>
           </div>
         </form>
       )}
 
-      {transactions.isError && <p className="error">{transactions.error.message}</p>}
-      {convert.isError && <p className="error">{convert.error.message}</p>}
-      {pdfError && <p className="error">{pdfError}</p>}
-      <div className="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Document</th>
-              <th>Date</th>
-              <th>Party</th>
-              <th>Amount</th>
-              <th>CGST</th>
-              <th>SGST</th>
-              <th>IGST</th>
-              <th>Total</th>
-              <th>Paid</th>
-              <th>Balance</th>
-              <th>Status</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {transactions.data?.map((transaction) => {
-              const due = outstandingMinor(transaction)
-              const canRecordPayment =
-                (transaction.document_type === 'invoice' ||
-                  transaction.document_type === 'purchase') &&
-                transaction.status === 'finalized' &&
-                transaction.party_id !== null &&
-                due > 0
-              return (
-                <tr key={transaction.id}>
-                  <td>{transaction.document_number ?? transaction.document_type}</td>
-                  <td>{transaction.transaction_date}</td>
-                  <td>{transaction.party_name ?? 'Walk-in'}</td>
-                  <td>{formatMoney(transaction.subtotal_minor)}</td>
-                  <td>{formatMoney(transaction.cgst_minor)}</td>
-                  <td>{formatMoney(transaction.sgst_minor)}</td>
-                  <td>{formatMoney(transaction.igst_minor)}</td>
-                  <td>{formatMoney(transaction.grand_total_minor)}</td>
-                  <td>{formatMoney(transaction.amount_paid_minor)}</td>
-                  <td>{formatMoney(due)}</td>
-                  <td>
-                    <span className={`status-pill status-${transaction.payment_status}`}>
-                      {transaction.payment_status}
-                    </span>
-                  </td>
-                  <td>
-                    <button
-                      className="text-button"
-                      type="button"
-                      onClick={() => handleDownloadPdf(transaction)}
-                    >
-                      PDF
-                    </button>
-                    {canRecordPayment && (
-                      <button
-                        className="text-button"
-                        type="button"
-                        onClick={() => openPaymentPanel(transaction)}
-                      >
-                        Record payment
-                      </button>
-                    )}
-                    {transaction.document_type === 'quotation' &&
-                      transaction.status !== 'converted' && (
-                        <button
-                          className="text-button"
-                          type="button"
-                          disabled={convert.isPending}
-                          onClick={() => convert.mutate(transaction.id)}
-                        >
-                          Convert
-                        </button>
-                      )}
-                  </td>
-                </tr>
-              )
-            })}
-            {transactions.data?.length === 0 && (
-              <tr>
-                <td colSpan={12}>No transactions match these filters.</td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+      {transactions.isError && (
+        <div className="error-banner" role="alert">
+          <IconAlert size={16} />
+          <span>{transactions.error.message}</span>
+        </div>
+      )}
+
+      {transactions.isLoading ? (
+        <TableSkeleton rows={7} cols={8} />
+      ) : (
+        <div className={`table-card ${transactions.isPlaceholderData ? 'is-refetching' : ''}`}>
+          {rows.length === 0 ? (
+            <EmptyState
+              icon={<IconList size={22} />}
+              title={hasFilters ? 'No matching transactions' : 'No transactions yet'}
+              description={
+                hasFilters
+                  ? 'Try adjusting your search or filter selections.'
+                  : 'Create an invoice, quotation, or purchase bill to see it tracked here.'
+              }
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Document</th>
+                    <th>Date</th>
+                    <th>Party</th>
+                    <th className="num">Taxable</th>
+                    <th className="num">GST</th>
+                    <th className="num">Total</th>
+                    <th className="num">Balance</th>
+                    <th>Status</th>
+                    <th style={{ textAlign: 'right' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((transaction) => {
+                    const due = outstandingMinor(transaction)
+                    const canRecordPayment =
+                      (transaction.document_type === 'invoice' ||
+                        transaction.document_type === 'purchase') &&
+                      transaction.status === 'finalized' &&
+                      transaction.party_id !== null &&
+                      due > 0
+                    return (
+                      <tr key={transaction.id}>
+                        <td>
+                          <strong className="mono">
+                            {transaction.document_number ?? transaction.document_type}
+                          </strong>
+                          <div className="muted" style={{ textTransform: 'capitalize' }}>
+                            {transaction.document_type.replace('_', ' ')}
+                          </div>
+                        </td>
+                        <td className="mono">{transaction.transaction_date}</td>
+                        <td>{transaction.party_name ?? 'Walk-in'}</td>
+                        <td className="num">{formatMoney(transaction.subtotal_minor)}</td>
+                        <td className="num">{formatMoney(transaction.tax_minor)}</td>
+                        <td className="num">
+                          <strong>{formatMoney(transaction.grand_total_minor)}</strong>
+                        </td>
+                        <td className="num">{formatMoney(due)}</td>
+                        <td>
+                          <span className={`status-pill status-${transaction.payment_status}`}>
+                            {transaction.payment_status}
+                          </span>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <div className="table-actions">
+                            <button
+                              className="text-button"
+                              type="button"
+                              disabled={downloadingId === transaction.id}
+                              onClick={() => handleDownloadPdf(transaction)}
+                            >
+                              {downloadingId === transaction.id ? (
+                                <span className="btn-spinner" aria-hidden="true" />
+                              ) : (
+                                <IconDownload size={14} />
+                              )}
+                              PDF
+                            </button>
+                            {canRecordPayment && (
+                              <button
+                                className="text-button"
+                                type="button"
+                                onClick={() => openPaymentPanel(transaction)}
+                              >
+                                Pay
+                              </button>
+                            )}
+                            {transaction.document_type === 'quotation' &&
+                              transaction.status !== 'converted' && (
+                                <button
+                                  className="text-button"
+                                  type="button"
+                                  disabled={convert.isPending}
+                                  onClick={() => convert.mutate(transaction.id)}
+                                >
+                                  Convert
+                                </button>
+                              )}
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <Pagination
+            page={page}
+            pageSize={pageSize}
+            itemCount={rows.length}
+            isFetching={transactions.isFetching}
+            onPageChange={setPage}
+            onPageSizeChange={(next) => {
+              setPageSize(next)
+              setPage(0)
+            }}
+            onPrefetchNext={prefetchNext}
+          />
+        </div>
+      )}
     </section>
   )
 }

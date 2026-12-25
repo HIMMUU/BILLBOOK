@@ -1,12 +1,15 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { IconAlert, IconPlus, IconShoppingBag } from '../components/Icons'
 import { SetupRequired } from '../components/SetupRequired'
+import { useToast } from '../lib/useToast'
 import { LOCAL_TODAY, PAYMENT_MODES, api, formatMoney } from '../lib/api'
 import type { Invoice, Item, Party } from '../types'
 
 export function PurchasesPage({ enabled }: { enabled: boolean }) {
   const queryClient = useQueryClient()
+  const toast = useToast()
   const [supplierId, setSupplierId] = useState('')
   const [lines, setLines] = useState(() => [
     { key: crypto.randomUUID(), itemId: '', quantity: '1', discount: '0' },
@@ -15,8 +18,16 @@ export function PurchasesPage({ enabled }: { enabled: boolean }) {
   const [paymentMode, setPaymentMode] = useState('cash')
   const [idempotencyKey, setIdempotencyKey] = useState('')
 
-  const items = useQuery({ queryKey: ['items'], queryFn: () => api<Item[]>('/items'), enabled })
-  const parties = useQuery({ queryKey: ['parties'], queryFn: () => api<Party[]>('/parties'), enabled })
+  const items = useQuery({
+    queryKey: ['items', '', 0, 500],
+    queryFn: () => api<Item[]>('/items?limit=500&offset=0'),
+    enabled,
+  })
+  const parties = useQuery({
+    queryKey: ['parties', '', 0, 500],
+    queryFn: () => api<Party[]>('/parties?limit=500&offset=0'),
+    enabled,
+  })
   const suppliers = (parties.data ?? []).filter(
     (party) => party.party_type === 'supplier' || party.party_type === 'both',
   )
@@ -26,9 +37,8 @@ export function PurchasesPage({ enabled }: { enabled: boolean }) {
     const quantityValue = Number(line.quantity)
     const discountValue = Number(line.discount || '0')
     const validQuantity = Number.isFinite(quantityValue) && quantityValue > 0
-    const discountMinor = Number.isFinite(discountValue) && discountValue >= 0
-      ? Math.round(discountValue * 100)
-      : -1
+    const discountMinor =
+      Number.isFinite(discountValue) && discountValue >= 0 ? Math.round(discountValue * 100) : -1
     const grossMinor =
       item && validQuantity
         ? Math.trunc((Math.round(quantityValue * 1000) * item.purchase_price_minor) / 1000)
@@ -80,7 +90,7 @@ export function PurchasesPage({ enabled }: { enabled: boolean }) {
         headers: { 'Idempotency-Key': variables.requestKey },
         body: JSON.stringify(variables.request),
       }),
-    onSuccess: () => {
+    onSuccess: (bill) => {
       setLines([{ key: crypto.randomUUID(), itemId: '', quantity: '1', discount: '0' }])
       setAmountPaid('0')
       setIdempotencyKey('')
@@ -90,7 +100,9 @@ export function PurchasesPage({ enabled }: { enabled: boolean }) {
       queryClient.invalidateQueries({ queryKey: ['inventory'] })
       queryClient.invalidateQueries({ queryKey: ['report-summary'] })
       queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
+      toast.success(`Purchase bill ${bill.document_number} recorded.`)
     },
+    onError: (err: Error) => toast.error(err.message),
   })
 
   const submit = (event: FormEvent) => {
@@ -120,7 +132,14 @@ export function PurchasesPage({ enabled }: { enabled: boolean }) {
   if (!enabled) return <SetupRequired />
   return (
     <section className="page">
-      <h1>Record purchase bill</h1>
+      <div className="page-header">
+        <div className="page-header-copy">
+          <h1>Record Purchase Bill</h1>
+          <p className="page-subtitle">
+            Log supplier bills to automatically update inventory, input GST credit, and payables.
+          </p>
+        </div>
+      </div>
       <form className="panel" onSubmit={submit}>
         <div className="form-grid">
           <label>
@@ -174,104 +193,131 @@ export function PurchasesPage({ enabled }: { enabled: boolean }) {
         </div>
         <div className="document-lines">
           {calculatedLines.map((line) => (
-            <div className="document-line sales-line" key={line.key}>
-              <label>
-                Item
-                <select
-                  value={line.itemId}
-                  onChange={(event) => {
-                    const itemId = event.target.value
-                    setLines((current) =>
-                      current.map((entry) =>
-                        entry.key === line.key ? { ...entry, itemId } : entry,
-                      ),
-                    )
+            <div className="doc-line-card" key={line.key}>
+              <div className="document-line sales-line">
+                <label>
+                  Item
+                  <select
+                    value={line.itemId}
+                    onChange={(event) => {
+                      const itemId = event.target.value
+                      setLines((current) =>
+                        current.map((entry) =>
+                          entry.key === line.key ? { ...entry, itemId } : entry,
+                        ),
+                      )
+                      resetKey()
+                    }}
+                    required
+                  >
+                    <option value="">Select item</option>
+                    {(items.data ?? []).map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name} · {formatMoney(item.purchase_price_minor)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Quantity
+                  <input
+                    type="number"
+                    min="0.001"
+                    step="0.001"
+                    value={line.quantity}
+                    onChange={(event) => {
+                      const quantity = event.target.value
+                      setLines((current) =>
+                        current.map((entry) =>
+                          entry.key === line.key ? { ...entry, quantity } : entry,
+                        ),
+                      )
+                      resetKey()
+                    }}
+                    required
+                  />
+                </label>
+                <label>
+                  Discount (₹)
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={line.discount}
+                    onChange={(event) => {
+                      const discount = event.target.value
+                      setLines((current) =>
+                        current.map((entry) =>
+                          entry.key === line.key ? { ...entry, discount } : entry,
+                        ),
+                      )
+                      resetKey()
+                    }}
+                  />
+                </label>
+                <span className="document-line-total">{formatMoney(line.totalMinor)}</span>
+                <button
+                  className="danger-text-btn"
+                  type="button"
+                  disabled={lines.length === 1}
+                  onClick={() => {
+                    setLines((current) => current.filter((entry) => entry.key !== line.key))
                     resetKey()
                   }}
-                  required
                 >
-                  <option value="">Select item</option>
-                  {(items.data ?? []).map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name} · {formatMoney(item.purchase_price_minor)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Quantity
-                <input
-                  type="number"
-                  min="0.001"
-                  step="0.001"
-                  value={line.quantity}
-                  onChange={(event) => {
-                    const quantity = event.target.value
-                    setLines((current) =>
-                      current.map((entry) =>
-                        entry.key === line.key ? { ...entry, quantity } : entry,
-                      ),
-                    )
-                    resetKey()
-                  }}
-                  required
-                />
-              </label>
-              <label>
-                Discount (₹)
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={line.discount}
-                  onChange={(event) => {
-                    const discount = event.target.value
-                    setLines((current) =>
-                      current.map((entry) =>
-                        entry.key === line.key ? { ...entry, discount } : entry,
-                      ),
-                    )
-                    resetKey()
-                  }}
-                />
-              </label>
-              <span className="document-line-total">{formatMoney(line.totalMinor)}</span>
-              <button
-                className="text-button"
-                type="button"
-                disabled={lines.length === 1}
-                onClick={() => {
-                  setLines((current) => current.filter((entry) => entry.key !== line.key))
-                  resetKey()
-                }}
-              >
-                Remove
-              </button>
+                  Remove
+                </button>
+              </div>
             </div>
           ))}
-          <button
-            className="text-button"
-            type="button"
-            onClick={() => {
-              setLines((current) => [
-                ...current,
-                { key: crypto.randomUUID(), itemId: '', quantity: '1', discount: '0' },
-              ])
-              resetKey()
-            }}
-          >
-            Add line
-          </button>
+          <div>
+            <button
+              className="secondary-btn"
+              type="button"
+              onClick={() => {
+                setLines((current) => [
+                  ...current,
+                  { key: crypto.randomUUID(), itemId: '', quantity: '1', discount: '0' },
+                ])
+                resetKey()
+              }}
+            >
+              <IconPlus size={15} /> Add line
+            </button>
+          </div>
         </div>
-        <p>
-          Bill total: <strong>{formatMoney(totalMinor)}</strong>
-        </p>
+        <div className="totals-list" style={{ maxWidth: 320, marginBottom: 16 }}>
+          <div className="totals-row">
+            <span>Subtotal</span>
+            <strong>{formatMoney(subtotalMinor)}</strong>
+          </div>
+          <div className="totals-row">
+            <span>Input GST</span>
+            <strong>{formatMoney(taxMinor)}</strong>
+          </div>
+          <div className="totals-row grand-total-row">
+            <span>Bill total</span>
+            <strong>{formatMoney(totalMinor)}</strong>
+          </div>
+        </div>
         {paidMinor > totalMinor && (
-          <p className="error">Paid amount cannot exceed the purchase total.</p>
+          <div className="error-banner" role="alert">
+            <IconAlert size={16} />
+            <span>Paid amount cannot exceed the purchase total.</span>
+          </div>
         )}
-        {suppliers.length === 0 && <p>Add a supplier in Parties before recording a bill.</p>}
-        {(items.data ?? []).length === 0 && <p>Add an item before recording a bill.</p>}
-        {create.isError && <p className="error">{create.error.message}</p>}
+        {suppliers.length === 0 && (
+          <p className="muted">Add a supplier in Parties before recording a bill.</p>
+        )}
+        {(items.data ?? []).length === 0 && (
+          <p className="muted">Add a product before recording a bill.</p>
+        )}
+        {create.isError && (
+          <div className="error-banner" role="alert">
+            <IconAlert size={16} />
+            <span>{create.error.message}</span>
+          </div>
+        )}
         <button
           className="primary"
           type="submit"
@@ -284,6 +330,11 @@ export function PurchasesPage({ enabled }: { enabled: boolean }) {
             paidMinor > totalMinor
           }
         >
+          {create.isPending ? (
+            <span className="btn-spinner" aria-hidden="true" />
+          ) : (
+            <IconShoppingBag size={16} />
+          )}
           Record purchase
         </button>
       </form>

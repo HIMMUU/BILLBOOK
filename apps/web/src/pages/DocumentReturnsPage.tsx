@@ -1,7 +1,10 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { IconAlert, IconCheck, IconRotateCcw } from '../components/Icons'
 import { SetupRequired } from '../components/SetupRequired'
+import { TableSkeleton } from '../components/Skeleton'
+import { useToast } from '../lib/useToast'
 import { LOCAL_TODAY, api, formatMoney, formatQuantity } from '../lib/api'
 import type { Invoice, ReturnableLine, Transaction } from '../types'
 
@@ -13,6 +16,7 @@ export function DocumentReturnsPage({
   kind: 'purchase' | 'sales'
 }) {
   const queryClient = useQueryClient()
+  const toast = useToast()
   const [documentId, setDocumentId] = useState('')
   const [quantities, setQuantities] = useState<Record<string, string>>({})
   const [idempotencyKey, setIdempotencyKey] = useState('')
@@ -22,8 +26,8 @@ export function DocumentReturnsPage({
   const documentType = isPurchase ? 'purchase' : 'invoice'
 
   const transactions = useQuery({
-    queryKey: ['transactions'],
-    queryFn: () => api<Transaction[]>('/transactions'),
+    queryKey: ['transactions', '', 0, 500],
+    queryFn: () => api<Transaction[]>('/transactions?limit=500&offset=0'),
     enabled,
   })
   const sourceDocuments = (transactions.data ?? []).filter(
@@ -85,7 +89,11 @@ export function DocumentReturnsPage({
       queryClient.invalidateQueries({ queryKey: ['inventory'] })
       queryClient.invalidateQueries({ queryKey: ['report-summary'] })
       queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
+      toast.success(
+        `${isPurchase ? 'Purchase return' : 'Credit note'} ${result.document_number} recorded.`,
+      )
     },
+    onError: (err: Error) => toast.error(err.message),
   })
 
   const resetKey = () => {
@@ -104,9 +112,19 @@ export function DocumentReturnsPage({
   if (!enabled) return <SetupRequired />
   return (
     <section className="page">
-      <h1>{isPurchase ? 'Record purchase return' : 'Record sales return'}</h1>
+      <div className="page-header">
+        <div className="page-header-copy">
+          <h1>{isPurchase ? 'Purchase Returns' : 'Sales Returns (Credit Notes)'}</h1>
+          <p className="page-subtitle">
+            {isPurchase
+              ? 'Return goods to suppliers — updates stock and supplier credit automatically.'
+              : 'Issue credit notes against finalized invoices — restores stock and reverses GST.'}
+          </p>
+        </div>
+      </div>
+
       <form className="panel" onSubmit={submit}>
-        <label>
+        <label className="full-width-field">
           {documentLabel}
           <select
             value={documentId}
@@ -128,77 +146,106 @@ export function DocumentReturnsPage({
             ))}
           </select>
         </label>
-        <p>
-          {isPurchase
-            ? 'Returned goods reduce stock and the supplier balance; this records supplier credit, not a cash refund.'
-            : 'Returned goods increase stock and create a customer credit note, not a cash refund.'}
-        </p>
-        {transactions.isError && <p className="error">{transactions.error.message}</p>}
-        {transactions.isLoading && (
-          <p>Loading {isPurchase ? 'purchase bills' : 'customer invoices'}…</p>
+
+        {transactions.isError && (
+          <div className="error-banner" role="alert">
+            <IconAlert size={16} />
+            <span>{transactions.error.message}</span>
+          </div>
         )}
-        {returnableLines.isError && <p className="error">{returnableLines.error.message}</p>}
-        {returnableLines.isLoading && <p>Loading document lines…</p>}
-        {documentId && returnableLines.data?.length === 0 && (
-          <p>All quantities on this document have already been returned.</p>
+        {returnableLines.isError && (
+          <div className="error-banner" role="alert">
+            <IconAlert size={16} />
+            <span>{returnableLines.error.message}</span>
+          </div>
+        )}
+        {(transactions.isLoading || returnableLines.isLoading) && (
+          <div style={{ margin: '12px 0' }}>
+            <TableSkeleton rows={3} cols={2} />
+          </div>
+        )}
+        {documentId && !returnableLines.isLoading && returnableLines.data?.length === 0 && (
+          <p className="muted">All quantities on this document have already been returned.</p>
         )}
         {returnableLines.data && returnableLines.data.length > 0 && (
           <div className="document-lines">
             {returnableLines.data.map((line) => (
-              <div className="document-line" key={line.source_line_id}>
-                <div>
-                  <strong>{line.item_name}</strong>
-                  <small>
-                    {formatQuantity(line.remaining_quantity_minor)} {line.unit} remaining ·{' '}
-                    {formatMoney(line.unit_price_minor)} each
-                  </small>
+              <div className="doc-line-card" key={line.source_line_id}>
+                <div className="document-line">
+                  <div>
+                    <strong>{line.item_name}</strong>
+                    <small>
+                      {formatQuantity(line.remaining_quantity_minor)} {line.unit} remaining ·{' '}
+                      {formatMoney(line.unit_price_minor)} each
+                    </small>
+                  </div>
+                  <label>
+                    Return quantity
+                    <input
+                      type="number"
+                      min="0.001"
+                      max={line.remaining_quantity_minor / 1000}
+                      step="0.001"
+                      placeholder="0"
+                      value={quantities[line.source_line_id] ?? ''}
+                      onChange={(event) => {
+                        setQuantities((current) => ({
+                          ...current,
+                          [line.source_line_id]: event.target.value,
+                        }))
+                        resetKey()
+                      }}
+                    />
+                  </label>
                 </div>
-                <label>
-                  Return quantity
-                  <input
-                    type="number"
-                    min="0.001"
-                    max={line.remaining_quantity_minor / 1000}
-                    step="0.001"
-                    value={quantities[line.source_line_id] ?? ''}
-                    onChange={(event) => {
-                      setQuantities((current) => ({
-                        ...current,
-                        [line.source_line_id]: event.target.value,
-                      }))
-                      resetKey()
-                    }}
-                  />
-                </label>
               </div>
             ))}
           </div>
         )}
         {requestedLines.some((line) => !line.valid) && (
-          <p className="error">
-            Return quantities must be positive and no greater than the remaining quantity.
-          </p>
+          <div className="error-banner" role="alert">
+            <IconAlert size={16} />
+            <span>
+              Return quantities must be positive and no greater than the remaining quantity.
+            </span>
+          </div>
         )}
-        <p>Return value is calculated from the original document&apos;s line prices, discounts, and GST.</p>
         {createdReturn && (
-          <p role="status">
-            {isPurchase ? 'Return' : 'Credit note'} {createdReturn.document_number} recorded for{' '}
-            {formatMoney(createdReturn.grand_total_minor)}.
-          </p>
+          <div className="panel success-card" role="status">
+            <span className="inline-actions" style={{ color: 'var(--brand-800)', fontWeight: 700 }}>
+              <IconCheck size={16} />
+              {isPurchase ? 'Return' : 'Credit note'} {createdReturn.document_number} recorded for{' '}
+              {formatMoney(createdReturn.grand_total_minor)}.
+            </span>
+          </div>
         )}
-        {create.isError && <p className="error">{create.error.message}</p>}
+        {create.isError && (
+          <div className="error-banner" role="alert">
+            <IconAlert size={16} />
+            <span>{create.error.message}</span>
+          </div>
+        )}
         {transactions.data && sourceDocuments.length === 0 && (
-          <p>
+          <p className="muted">
             {isPurchase
               ? 'Record a finalized purchase bill before creating a return.'
               : 'Assign an invoice to a customer to create a credit note.'}
           </p>
         )}
+        <p className="muted">
+          Return value is calculated proportionally from the original document&apos;s prices,
+          discounts, and GST.
+        </p>
         <button
           className="primary"
           type="submit"
           disabled={create.isPending || !documentId || !allLinesValid}
         >
+          {create.isPending ? (
+            <span className="btn-spinner" aria-hidden="true" />
+          ) : (
+            <IconRotateCcw size={16} />
+          )}
           {isPurchase ? 'Record return' : 'Issue credit note'}
         </button>
       </form>

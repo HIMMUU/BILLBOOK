@@ -1,12 +1,17 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { EmptyState } from '../components/EmptyState'
+import { IconAlert, IconWallet } from '../components/Icons'
 import { SetupRequired } from '../components/SetupRequired'
+import { TableSkeleton } from '../components/Skeleton'
+import { useToast } from '../lib/useToast'
 import { LOCAL_TODAY, PAYMENT_MODES, api, formatMoney, outstandingMinor } from '../lib/api'
 import type { Party, PaymentResponse, PaymentSummary, Transaction } from '../types'
 
 export function PaymentsPage({ enabled }: { enabled: boolean }) {
   const queryClient = useQueryClient()
+  const toast = useToast()
   const [customerId, setCustomerId] = useState('')
   const [invoiceId, setInvoiceId] = useState('')
   const [purchaseId, setPurchaseId] = useState('')
@@ -18,11 +23,15 @@ export function PaymentsPage({ enabled }: { enabled: boolean }) {
   const [idempotencyKey, setIdempotencyKey] = useState('')
 
   const transactions = useQuery({
-    queryKey: ['transactions'],
-    queryFn: () => api<Transaction[]>('/transactions'),
+    queryKey: ['transactions', '', 0, 500],
+    queryFn: () => api<Transaction[]>('/transactions?limit=500&offset=0'),
     enabled,
   })
-  const parties = useQuery({ queryKey: ['parties'], queryFn: () => api<Party[]>('/parties'), enabled })
+  const parties = useQuery({
+    queryKey: ['parties', '', 0, 500],
+    queryFn: () => api<Party[]>('/parties?limit=500&offset=0'),
+    enabled,
+  })
   const payments = useQuery({
     queryKey: ['payments'],
     queryFn: () => api<PaymentSummary[]>('/payments'),
@@ -92,7 +101,7 @@ export function PaymentsPage({ enabled }: { enabled: boolean }) {
         }),
       })
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
       setCustomerId('')
       setInvoiceId('')
       setPurchaseId('')
@@ -102,9 +111,14 @@ export function PaymentsPage({ enabled }: { enabled: boolean }) {
       setIdempotencyKey('')
       queryClient.invalidateQueries({ queryKey: ['transactions'] })
       queryClient.invalidateQueries({ queryKey: ['payments'] })
+      queryClient.invalidateQueries({ queryKey: ['sales-summary'] })
       queryClient.invalidateQueries({ queryKey: ['report-summary'] })
       queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
+      toast.success(
+        `Recorded ${res.payment_type === 'payment_in' ? 'receipt' : 'payment'} of ${formatMoney(res.amount_minor)}.`,
+      )
     },
+    onError: (err: Error) => toast.error(err.message),
   })
 
   const submit = (event: FormEvent) => {
@@ -118,7 +132,15 @@ export function PaymentsPage({ enabled }: { enabled: boolean }) {
   if (!enabled) return <SetupRequired />
   return (
     <section className="page">
-      <h1>Payments</h1>
+      <div className="page-header">
+        <div className="page-header-copy">
+          <h1>Payments</h1>
+          <p className="page-subtitle">
+            Record full or partial customer receipts, supplier payments, or unallocated advances.
+          </p>
+        </div>
+      </div>
+
       <form className="panel" onSubmit={submit}>
         <div className="form-grid">
           <label>
@@ -273,9 +295,17 @@ export function PaymentsPage({ enabled }: { enabled: boolean }) {
           </label>
         </div>
         {exceedsOutstanding && (
-          <p className="error">Payment cannot exceed the selected document balance.</p>
+          <div className="error-banner" role="alert">
+            <IconAlert size={16} />
+            <span>Payment cannot exceed the selected document balance.</span>
+          </div>
         )}
-        {create.isError && <p className="error">{create.error.message}</p>}
+        {create.isError && (
+          <div className="error-banner" role="alert">
+            <IconAlert size={16} />
+            <span>{create.error.message}</span>
+          </div>
+        )}
         <button
           className="primary"
           type="submit"
@@ -289,6 +319,11 @@ export function PaymentsPage({ enabled }: { enabled: boolean }) {
             exceedsOutstanding
           }
         >
+          {create.isPending ? (
+            <span className="btn-spinner" aria-hidden="true" />
+          ) : (
+            <IconWallet size={16} />
+          )}
           {paymentType === 'payment_in'
             ? selectedInvoice
               ? 'Record receipt'
@@ -300,42 +335,64 @@ export function PaymentsPage({ enabled }: { enabled: boolean }) {
       </form>
 
       <h2>Recent payments</h2>
-      {payments.isError && <p className="error">{payments.error.message}</p>}
-      <div className="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Date</th>
-              <th>Type</th>
-              <th>Party</th>
-              <th>Mode</th>
-              <th>Amount</th>
-              <th>Allocated</th>
-              <th>Unallocated</th>
-              <th>Reference</th>
-            </tr>
-          </thead>
-          <tbody>
-            {payments.data?.map((payment) => (
-              <tr key={payment.id}>
-                <td>{payment.payment_date}</td>
-                <td>{payment.payment_type === 'payment_in' ? 'Receipt' : 'Payment out'}</td>
-                <td>{payment.party_name ?? 'Walk-in'}</td>
-                <td>{payment.payment_mode}</td>
-                <td>{formatMoney(payment.amount_minor)}</td>
-                <td>{formatMoney(payment.allocated_minor)}</td>
-                <td>{formatMoney(payment.unallocated_minor)}</td>
-                <td>{payment.reference ?? '-'}</td>
-              </tr>
-            ))}
-            {payments.data?.length === 0 && (
-              <tr>
-                <td colSpan={8}>No payments recorded yet.</td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+      {payments.isError && (
+        <div className="error-banner" role="alert">
+          <IconAlert size={16} />
+          <span>{payments.error.message}</span>
+        </div>
+      )}
+      {payments.isLoading ? (
+        <TableSkeleton rows={5} cols={7} />
+      ) : (
+        <div className="table-card">
+          {(payments.data ?? []).length === 0 ? (
+            <EmptyState
+              icon={<IconWallet size={22} />}
+              title="No payments recorded yet"
+              description="Record a customer receipt or supplier payment above to see it here."
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Type</th>
+                    <th>Party</th>
+                    <th>Mode</th>
+                    <th className="num">Amount</th>
+                    <th className="num">Allocated</th>
+                    <th className="num">Unallocated</th>
+                    <th>Reference</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {payments.data?.map((payment) => (
+                    <tr key={payment.id}>
+                      <td className="mono">{payment.payment_date}</td>
+                      <td>
+                        <span
+                          className={`status-pill ${payment.payment_type === 'payment_in' ? 'status-paid' : 'status-partial'}`}
+                        >
+                          {payment.payment_type === 'payment_in' ? 'Receipt' : 'Payment out'}
+                        </span>
+                      </td>
+                      <td>{payment.party_name ?? 'Walk-in'}</td>
+                      <td style={{ textTransform: 'uppercase' }}>{payment.payment_mode}</td>
+                      <td className="num">
+                        <strong>{formatMoney(payment.amount_minor)}</strong>
+                      </td>
+                      <td className="num">{formatMoney(payment.allocated_minor)}</td>
+                      <td className="num">{formatMoney(payment.unallocated_minor)}</td>
+                      <td className="mono">{payment.reference ?? <span className="muted">—</span>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
     </section>
   )
 }
