@@ -10,7 +10,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    auth::{authenticated_user, verified_writer_member},
+    auth::{authenticated_user, verified_business_member, verified_writer_member},
     error::{
         ApiError, AppState, bad_request, database_error, forbidden, service_unavailable,
     },
@@ -81,8 +81,8 @@ pub struct BusinessMembership {
     pub phone: Option<String>,
     pub email: Option<String>,
     pub address: Option<serde_json::Value>,
-    pub logo_data_url: Option<String>,
-    pub stamp_signature_data_url: Option<String>,
+    pub has_logo: bool,
+    pub has_stamp_signature: bool,
     pub bank_account_name: Option<String>,
     pub bank_name: Option<String>,
     pub bank_account_number: Option<String>,
@@ -220,10 +220,11 @@ pub async fn list_businesses(
     headers: HeaderMap,
 ) -> Result<Json<Vec<BusinessMembership>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let user_id = authenticated_user(db, &headers).await?;
+    let user_id = authenticated_user(db, &state, &headers).await?;
     let businesses = sqlx::query_as::<_, BusinessMembership>(
         r#"SELECT b.id, b.name, b.gstin, b.pan, b.state_code, b.phone, b.email, b.address,
-                  b.logo_data_url, b.stamp_signature_data_url,
+                  (b.logo_data_url IS NOT NULL) AS has_logo,
+                  (b.stamp_signature_data_url IS NOT NULL) AS has_stamp_signature,
                   b.bank_account_name, b.bank_name, b.bank_account_number,
                   b.bank_ifsc, b.bank_branch, b.terms_and_conditions, m.role
            FROM businesses AS b
@@ -241,6 +242,37 @@ pub async fn list_businesses(
 }
 
 #[utoipa::path(
+    get,
+    path = "/api/v1/businesses/{business_id}",
+    params(("business_id" = Uuid, Path, description = "Business identifier")),
+    responses((status = 200, description = "Full business profile including branding images", body = Business))
+)]
+pub async fn get_business(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(target_id): AxumPath<Uuid>,
+) -> Result<Json<Business>, ApiError> {
+    let db = state.db.as_ref().ok_or_else(service_unavailable)?;
+    let member = verified_business_member(db, &state, &headers).await?;
+    if member.business_id != target_id {
+        return Err(forbidden("Business ID does not match active business header"));
+    }
+    let business = sqlx::query_as::<_, Business>(
+        r#"SELECT id, name, gstin, pan, state_code, phone, email, address,
+                  logo_data_url, stamp_signature_data_url,
+                  bank_account_name, bank_name, bank_account_number,
+                  bank_ifsc, bank_branch, terms_and_conditions
+           FROM businesses
+           WHERE id = $1 AND deleted_at IS NULL"#,
+    )
+    .bind(member.business_id)
+    .fetch_one(db)
+    .await
+    .map_err(database_error)?;
+    Ok(Json(business))
+}
+
+#[utoipa::path(
     post,
     path = "/api/v1/businesses",
     request_body = BusinessCreate,
@@ -252,7 +284,7 @@ pub async fn create_business(
     Json(input): Json<BusinessCreate>,
 ) -> Result<(StatusCode, Json<Business>), ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let user_id = authenticated_user(db, &headers).await?;
+    let user_id = authenticated_user(db, &state, &headers).await?;
     let valid = validate_business_fields(&input)?;
 
     let mut tx = db.begin().await.map_err(database_error)?;
@@ -357,7 +389,7 @@ pub async fn update_business(
     Json(input): Json<BusinessCreate>,
 ) -> Result<Json<Business>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_writer_member(db, &headers, &["owner", "admin"]).await?;
+    let member = verified_writer_member(db, &state, &headers, &["owner", "admin"]).await?;
     if member.business_id != target_id {
         return Err(forbidden("Business ID does not match active business header"));
     }

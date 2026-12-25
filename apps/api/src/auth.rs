@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use chrono::{Duration as ChronoDuration, Utc};
-use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{EncodingKey, Header, Validation, decode, encode};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,8 +17,10 @@ use uuid::Uuid;
 
 use crate::error::{
     ApiError, AppState, bad_request, conflict, database_error, forbidden, internal_error,
-    service_unavailable, unauthorized,
+    service_unavailable, too_many_requests, unauthorized,
 };
+
+const MAX_PASSWORD_BYTES: usize = 128;
 
 #[derive(Deserialize, ToSchema)]
 pub struct SignupCreate {
@@ -63,8 +65,32 @@ pub struct MemberContext {
     pub user_id: Uuid,
 }
 
-fn jwt_secret() -> String {
-    std::env::var("JWT_SECRET").expect("JWT_SECRET must be configured")
+fn client_rate_key(headers: &HeaderMap, action: &str) -> String {
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("unknown");
+    format!("{action}:{ip}")
+}
+
+fn check_auth_rate_limit(state: &AppState, headers: &HeaderMap, action: &str) -> Result<(), ApiError> {
+    let key = client_rate_key(headers, action);
+    if !state.auth_limiter.allow(&key) {
+        return Err(too_many_requests(
+            "Too many authentication attempts. Please wait a minute and try again.",
+        ));
+    }
+    Ok(())
 }
 
 fn refresh_hash(token: &str) -> String {
@@ -73,22 +99,25 @@ fn refresh_hash(token: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn new_access_token(user_id: Uuid) -> Result<String, jsonwebtoken::errors::Error> {
+fn new_access_token(
+    encoding_key: &EncodingKey,
+    user_id: Uuid,
+) -> Result<String, jsonwebtoken::errors::Error> {
     let now = Utc::now();
     let claims = AccessClaims {
         sub: user_id.to_string(),
         iat: now.timestamp(),
         exp: (now + ChronoDuration::minutes(15)).timestamp(),
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(jwt_secret().as_bytes()),
-    )
+    encode(&Header::default(), &claims, encoding_key)
 }
 
-async fn new_auth_response(db: &PgPool, user_id: Uuid) -> Result<AuthResponse, ApiError> {
-    let access_token = new_access_token(user_id).map_err(|error| {
+async fn new_auth_response(
+    db: &PgPool,
+    encoding_key: &EncodingKey,
+    user_id: Uuid,
+) -> Result<AuthResponse, ApiError> {
+    let access_token = new_access_token(encoding_key, user_id).map_err(|error| {
         tracing::error!(error = %error, "failed to issue access token");
         internal_error("Failed to create session")
     })?;
@@ -114,23 +143,26 @@ async fn new_auth_response(db: &PgPool, user_id: Uuid) -> Result<AuthResponse, A
     })
 }
 
-pub async fn authenticated_user(db: &PgPool, headers: &HeaderMap) -> Result<Uuid, ApiError> {
+fn decode_access_user_id(state: &AppState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(|| unauthorized("Bearer access token is required"))?;
 
-    let decoded = decode::<AccessClaims>(
-        token,
-        &DecodingKey::from_secret(jwt_secret().as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|_| unauthorized("Access token is invalid or expired"))?;
+    let decoded = decode::<AccessClaims>(token, &state.jwt_decoding_key, &Validation::default())
+        .map_err(|_| unauthorized("Access token is invalid or expired"))?;
 
-    let user_id = Uuid::parse_str(&decoded.claims.sub)
-        .map_err(|_| unauthorized("Access token subject is invalid"))?;
+    Uuid::parse_str(&decoded.claims.sub)
+        .map_err(|_| unauthorized("Access token subject is invalid"))
+}
 
+pub async fn authenticated_user(
+    db: &PgPool,
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Uuid, ApiError> {
+    let user_id = decode_access_user_id(state, headers)?;
     let exists = sqlx::query_scalar::<_, Uuid>(
         r#"SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL"#,
     )
@@ -150,18 +182,20 @@ fn header_business_id(headers: &HeaderMap) -> Result<Uuid, ApiError> {
         .ok_or_else(|| bad_request("X-Business-ID header is required"))
 }
 
-pub async fn verified_business_member(
+/// Single-round-trip user + membership check (avoids 2 sequential WAN queries).
+async fn fetch_member_role(
     db: &PgPool,
-    headers: &HeaderMap,
-) -> Result<MemberContext, ApiError> {
-    let user_id = authenticated_user(db, headers).await?;
-    let business_id = header_business_id(headers)?;
-    let allowed = sqlx::query_scalar::<_, Uuid>(
-        r#"SELECT business_id
-           FROM memberships
-           WHERE user_id = $1
-             AND business_id = $2
-             AND deleted_at IS NULL"#,
+    user_id: Uuid,
+    business_id: Uuid,
+) -> Result<String, ApiError> {
+    let row = sqlx::query_as::<_, (Option<String>,)>(
+        r#"SELECT m.role
+           FROM users AS u
+           LEFT JOIN memberships AS m
+             ON m.user_id = u.id
+            AND m.business_id = $2
+            AND m.deleted_at IS NULL
+           WHERE u.id = $1 AND u.deleted_at IS NULL"#,
     )
     .bind(user_id)
     .bind(business_id)
@@ -169,39 +203,43 @@ pub async fn verified_business_member(
     .await
     .map_err(database_error)?;
 
-    allowed
-        .map(|business_id| MemberContext {
-            business_id,
-            user_id,
-        })
-        .ok_or_else(|| forbidden("User is not a member of this business"))
+    match row {
+        None => Err(unauthorized("Access token user is no longer active")),
+        Some((None,)) => Err(forbidden("User is not a member of this business")),
+        Some((Some(role),)) => Ok(role),
+    }
+}
+
+pub async fn verified_business_member(
+    db: &PgPool,
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<MemberContext, ApiError> {
+    let user_id = decode_access_user_id(state, headers)?;
+    let business_id = header_business_id(headers)?;
+    let _role = fetch_member_role(db, user_id, business_id).await?;
+    Ok(MemberContext {
+        business_id,
+        user_id,
+    })
 }
 
 pub async fn verified_writer_member(
     db: &PgPool,
+    state: &AppState,
     headers: &HeaderMap,
     allowed_roles: &[&str],
 ) -> Result<MemberContext, ApiError> {
-    let user_id = authenticated_user(db, headers).await?;
+    let user_id = decode_access_user_id(state, headers)?;
     let business_id = header_business_id(headers)?;
-    let role = sqlx::query_scalar::<_, String>(
-        r#"SELECT role
-           FROM memberships
-           WHERE user_id = $1 AND business_id = $2 AND deleted_at IS NULL"#,
-    )
-    .bind(user_id)
-    .bind(business_id)
-    .fetch_optional(db)
-    .await
-    .map_err(database_error)?;
-
-    match role {
-        Some(role) if allowed_roles.contains(&role.as_str()) => Ok(MemberContext {
+    let role = fetch_member_role(db, user_id, business_id).await?;
+    if allowed_roles.contains(&role.as_str()) {
+        Ok(MemberContext {
             business_id,
             user_id,
-        }),
-        Some(_) => Err(forbidden("Your business role cannot perform this write")),
-        None => Err(forbidden("User is not a member of this business")),
+        })
+    } else {
+        Err(forbidden("Your business role cannot perform this write"))
     }
 }
 
@@ -213,11 +251,16 @@ pub async fn verified_writer_member(
 )]
 pub async fn signup(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(input): Json<SignupCreate>,
 ) -> Result<(StatusCode, Json<AuthResponse>), ApiError> {
+    check_auth_rate_limit(&state, &headers, "signup")?;
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     if input.password.len() < 8 {
         return Err(bad_request("Password must be at least 8 characters"));
+    }
+    if input.password.len() > MAX_PASSWORD_BYTES {
+        return Err(bad_request("Password must be 128 characters or fewer"));
     }
     let display_name = input.display_name.trim();
     if display_name.is_empty() {
@@ -228,11 +271,16 @@ pub async fn signup(
         return Err(bad_request("Valid email is required"));
     }
 
-    let salt = SaltString::generate(&mut OsRng);
-    let password_hash = Argon2::default()
-        .hash_password(input.password.as_bytes(), &salt)
-        .map_err(|_| internal_error("Failed to secure password"))?
-        .to_string();
+    let password = input.password;
+    let password_hash = tokio::task::spawn_blocking(move || {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|h| h.to_string())
+    })
+    .await
+    .map_err(|_| internal_error("Failed to secure password"))?
+    .map_err(|_| internal_error("Failed to secure password"))?;
 
     let user_id = sqlx::query_scalar::<_, Uuid>(
         r#"INSERT INTO users (email, password_hash, display_name)
@@ -253,7 +301,7 @@ pub async fn signup(
         }
     })?;
 
-    let auth = new_auth_response(db, user_id).await?;
+    let auth = new_auth_response(db, &state.jwt_encoding_key, user_id).await?;
     Ok((StatusCode::CREATED, Json(auth)))
 }
 
@@ -265,9 +313,14 @@ pub async fn signup(
 )]
 pub async fn login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(input): Json<LoginCreate>,
 ) -> Result<Json<AuthResponse>, ApiError> {
+    check_auth_rate_limit(&state, &headers, "login")?;
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
+    if input.password.len() > MAX_PASSWORD_BYTES {
+        return Err(unauthorized("Invalid email or password"));
+    }
     let user = sqlx::query_as::<_, (Uuid, Option<String>)>(
         r#"SELECT id, password_hash
            FROM users
@@ -281,16 +334,25 @@ pub async fn login(
     let Some((user_id, Some(password_hash))) = user else {
         return Err(unauthorized("Invalid email or password"));
     };
-    let parsed = PasswordHash::new(&password_hash)
-        .map_err(|_| internal_error("Stored password is invalid"))?;
-    if Argon2::default()
-        .verify_password(input.password.as_bytes(), &parsed)
-        .is_err()
-    {
+
+    let password = input.password;
+    let verified = tokio::task::spawn_blocking(move || {
+        let parsed = PasswordHash::new(&password_hash).ok()?;
+        Some(
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .is_ok(),
+        )
+    })
+    .await
+    .map_err(|_| internal_error("Failed to verify password"))?
+    .ok_or_else(|| internal_error("Stored password is invalid"))?;
+
+    if !verified {
         return Err(unauthorized("Invalid email or password"));
     }
 
-    let auth = new_auth_response(db, user_id).await?;
+    let auth = new_auth_response(db, &state.jwt_encoding_key, user_id).await?;
     Ok(Json(auth))
 }
 
@@ -302,8 +364,10 @@ pub async fn login(
 )]
 pub async fn refresh(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(input): Json<RefreshCreate>,
 ) -> Result<Json<AuthResponse>, ApiError> {
+    check_auth_rate_limit(&state, &headers, "refresh")?;
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     let token_hash = refresh_hash(&input.refresh_token);
     let mut tx = db.begin().await.map_err(database_error)?;
@@ -324,7 +388,8 @@ pub async fn refresh(
         return Err(unauthorized("Refresh token is invalid or expired"));
     };
 
-    let access_token = new_access_token(user_id).map_err(|_| internal_error("Failed to create session"))?;
+    let access_token = new_access_token(&state.jwt_encoding_key, user_id)
+        .map_err(|_| internal_error("Failed to create session"))?;
     let refresh_token = Uuid::new_v4().to_string();
     let replacement_hash = refresh_hash(&refresh_token);
     let expires_at = Utc::now() + ChronoDuration::days(30);

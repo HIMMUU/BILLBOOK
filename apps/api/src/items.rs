@@ -14,7 +14,7 @@ use crate::{
     error::{
         ApiError, AppState, bad_request, conflict, database_error, not_found, service_unavailable,
     },
-    helpers::{AuditLogEntry, write_audit_log},
+    helpers::{AuditLogEntry, normalize_pagination, write_audit_log},
 };
 
 #[derive(Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
@@ -64,6 +64,14 @@ pub struct ItemCreate {
 #[derive(Deserialize)]
 pub struct ItemListQuery {
     pub q: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct PaginationQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -135,6 +143,7 @@ pub async fn create_item(
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     let member = verified_writer_member(
         db,
+        &state,
         &headers,
         &["owner", "admin", "salesperson", "accountant"],
     )
@@ -221,6 +230,7 @@ pub async fn update_item(
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     let member = verified_writer_member(
         db,
+        &state,
         &headers,
         &["owner", "admin", "salesperson", "accountant"],
     )
@@ -320,7 +330,11 @@ pub async fn update_item(
 #[utoipa::path(
     get,
     path = "/api/v1/items",
-    params(("q" = Option<String>, Query, description = "Optional search filter on name, item code, barcode, or HSN/SAC")),
+    params(
+        ("q" = Option<String>, Query, description = "Optional search filter on name, item code, barcode, or HSN/SAC"),
+        ("limit" = Option<i64>, Query, description = "Page size (default 100, max 500)"),
+        ("offset" = Option<i64>, Query, description = "Offset for pagination (default 0)")
+    ),
     responses((status = 200, description = "List items", body = [Item]))
 )]
 pub async fn list_items(
@@ -329,7 +343,8 @@ pub async fn list_items(
     Query(query): Query<ItemListQuery>,
 ) -> Result<Json<Vec<Item>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
+    let (limit, offset) = normalize_pagination(query.limit, query.offset);
     let search = query
         .q
         .as_deref()
@@ -350,10 +365,13 @@ pub async fn list_items(
                   OR COALESCE(item_code, '') ILIKE $2
                   OR COALESCE(barcode, '') ILIKE $2
                   OR COALESCE(hsn_sac, '') ILIKE $2)
-           ORDER BY name"#,
+           ORDER BY name
+           LIMIT $3 OFFSET $4"#,
     )
     .bind(member.business_id)
     .bind(search)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(db)
     .await
     .map_err(database_error)?;
@@ -363,14 +381,20 @@ pub async fn list_items(
 #[utoipa::path(
     get,
     path = "/api/v1/inventory",
+    params(
+        ("limit" = Option<i64>, Query, description = "Page size (default 100, max 500)"),
+        ("offset" = Option<i64>, Query, description = "Offset for pagination (default 0)")
+    ),
     responses((status = 200, description = "Current item quantities from stock movements", body = [StockSummary]))
 )]
 pub async fn list_inventory(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(query): Query<PaginationQuery>,
 ) -> Result<Json<Vec<StockSummary>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
+    let (limit, offset) = normalize_pagination(query.limit, query.offset);
     let stock = sqlx::query_as::<_, StockSummary>(
         r#"SELECT i.id AS item_id, i.name, i.item_code, i.unit,
                   COALESCE(SUM(sl.quantity_change_minor), 0)::BIGINT
@@ -386,9 +410,12 @@ pub async fn list_inventory(
                ON sl.item_id = i.id AND sl.business_id = i.business_id
            WHERE i.business_id = $1 AND i.deleted_at IS NULL
            GROUP BY i.id
-           ORDER BY i.name"#,
+           ORDER BY i.name
+           LIMIT $2 OFFSET $3"#,
     )
     .bind(member.business_id)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(db)
     .await
     .map_err(database_error)?;
@@ -405,7 +432,7 @@ pub async fn list_accounts(
     headers: HeaderMap,
 ) -> Result<Json<Vec<Account>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let accounts = sqlx::query_as::<_, Account>(
         r#"SELECT id, code, name, account_type
            FROM accounts

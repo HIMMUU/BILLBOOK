@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use axum::http::HeaderMap;
 use chrono::{Datelike, NaiveDate};
 use serde::{Serialize, de::DeserializeOwned};
@@ -152,6 +154,12 @@ pub async fn next_document_number(
     ))
 }
 
+pub fn normalize_pagination(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
+    let limit = limit.unwrap_or(100).clamp(1, 500);
+    let offset = offset.unwrap_or(0).max(0);
+    (limit, offset)
+}
+
 pub async fn post_journal_entry(
     tx: &mut Transaction<'_, Postgres>,
     business_id: Uuid,
@@ -177,35 +185,63 @@ pub async fn post_journal_entry(
     .await
     .map_err(database_error)?;
 
-    for &(account_code, debit_minor, credit_minor) in lines {
-        if debit_minor == 0 && credit_minor == 0 {
-            continue;
-        }
-        let account_id = sqlx::query_scalar::<_, Uuid>(
-            r#"SELECT id FROM accounts
-               WHERE business_id = $1 AND code = $2 AND active = TRUE"#,
-        )
-        .bind(business_id)
-        .bind(account_code)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(database_error)?
-        .ok_or_else(|| internal_error("Required accounting account is missing"))?;
+    let active_lines: Vec<(&str, i64, i64)> = lines
+        .iter()
+        .copied()
+        .filter(|&(_, debit, credit)| debit != 0 || credit != 0)
+        .collect();
 
-        sqlx::query(
-            r#"INSERT INTO journal_lines (
-                   journal_entry_id, account_id, debit_minor, credit_minor
-               )
-               VALUES ($1, $2, $3, $4)"#,
-        )
-        .bind(journal_entry_id)
-        .bind(account_id)
-        .bind(debit_minor)
-        .bind(credit_minor)
-        .execute(&mut **tx)
-        .await
-        .map_err(database_error)?;
+    if active_lines.is_empty() {
+        return Ok(journal_entry_id);
     }
+
+    let mut unique_codes: Vec<String> = Vec::new();
+    let mut seen_codes = HashSet::new();
+    for &(code, _, _) in &active_lines {
+        if seen_codes.insert(code) {
+            unique_codes.push(code.to_owned());
+        }
+    }
+
+    let accounts = sqlx::query_as::<_, (String, Uuid)>(
+        r#"SELECT code, id FROM accounts
+           WHERE business_id = $1 AND code = ANY($2) AND active = TRUE"#,
+    )
+    .bind(business_id)
+    .bind(&unique_codes)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(database_error)?;
+
+    let account_map: HashMap<String, Uuid> = accounts.into_iter().collect();
+    let mut account_ids = Vec::with_capacity(active_lines.len());
+    let mut debits = Vec::with_capacity(active_lines.len());
+    let mut credits = Vec::with_capacity(active_lines.len());
+
+    for (code, debit_minor, credit_minor) in active_lines {
+        let Some(&account_id) = account_map.get(code) else {
+            return Err(internal_error("Required accounting account is missing"));
+        };
+        account_ids.push(account_id);
+        debits.push(debit_minor);
+        credits.push(credit_minor);
+    }
+
+    sqlx::query(
+        r#"INSERT INTO journal_lines (
+               journal_entry_id, account_id, debit_minor, credit_minor
+           )
+           SELECT $1, account_id, debit_minor, credit_minor
+           FROM UNNEST($2::UUID[], $3::BIGINT[], $4::BIGINT[])
+               AS t(account_id, debit_minor, credit_minor)"#,
+    )
+    .bind(journal_entry_id)
+    .bind(&account_ids)
+    .bind(&debits)
+    .bind(&credits)
+    .execute(&mut **tx)
+    .await
+    .map_err(database_error)?;
 
     Ok(journal_entry_id)
 }

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::verified_business_member,
-    error::{ApiError, AppState, bad_request, database_error, service_unavailable},
+    error::{ApiError, AppState, bad_request, database_error, internal_error, service_unavailable},
     helpers::{csv_escape, format_minor_decimal},
     pdf::{
         PdfBankDetails, PdfParty, PdfSummary, PdfSummaryRow, format_address_json,
@@ -201,86 +201,76 @@ pub async fn report_summary(
     headers: HeaderMap,
 ) -> Result<Json<ReportSummary>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let summary = sqlx::query_as::<_, ReportSummary>(
-        r#"SELECT
+        r#"WITH bounds AS (
+               SELECT
+                   (NOW() AT TIME ZONE 'Asia/Kolkata')::DATE AS today,
+                   date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata')::DATE AS month_start
+           ),
+           tx_agg AS (
+               SELECT
+                   COALESCE(SUM(
+                       CASE WHEN t.document_type = 'invoice'
+                            THEN t.grand_total_minor ELSE -t.grand_total_minor END
+                   ) FILTER (
+                       WHERE t.document_type IN ('invoice', 'sales_return')
+                         AND t.transaction_date = b.today
+                   ), 0)::BIGINT AS sales_today_minor,
+                   COALESCE(SUM(
+                       CASE WHEN t.document_type = 'invoice'
+                            THEN t.grand_total_minor ELSE -t.grand_total_minor END
+                   ) FILTER (
+                       WHERE t.document_type IN ('invoice', 'sales_return')
+                         AND t.transaction_date >= b.month_start
+                   ), 0)::BIGINT AS sales_month_minor,
+                   COALESCE(SUM(
+                       CASE WHEN t.document_type = 'purchase'
+                            THEN t.grand_total_minor ELSE -t.grand_total_minor END
+                   ) FILTER (
+                       WHERE t.document_type IN ('purchase', 'purchase_return')
+                         AND t.transaction_date >= b.month_start
+                   ), 0)::BIGINT AS purchases_month_minor,
+                   COALESCE(SUM(GREATEST(
+                       t.grand_total_minor - t.amount_paid_minor - t.amount_returned_minor, 0
+                   )) FILTER (
+                       WHERE t.document_type = 'invoice'
+                   ), 0)::BIGINT AS receivables_minor,
+                   COALESCE(SUM(GREATEST(
+                       t.grand_total_minor - t.amount_paid_minor - t.amount_returned_minor, 0
+                   )) FILTER (
+                       WHERE t.document_type = 'purchase'
+                   ), 0)::BIGINT AS payables_minor,
+                   COALESCE(SUM(
+                       CASE WHEN t.document_type = 'invoice' THEN t.tax_minor ELSE -t.tax_minor END
+                   ) FILTER (
+                       WHERE t.document_type IN ('invoice', 'sales_return')
+                         AND t.transaction_date >= b.month_start
+                   ), 0)::BIGINT AS output_tax_month_minor,
+                   COALESCE(SUM(
+                       CASE WHEN t.document_type = 'purchase' THEN t.tax_minor ELSE -t.tax_minor END
+                   ) FILTER (
+                       WHERE t.document_type IN ('purchase', 'purchase_return')
+                         AND t.transaction_date >= b.month_start
+                   ), 0)::BIGINT AS input_tax_month_minor
+               FROM transactions AS t
+               CROSS JOIN bounds AS b
+               WHERE t.business_id = $1
+                 AND t.status = 'finalized'
+           )
+           SELECT
+               tx_agg.sales_today_minor,
+               tx_agg.sales_month_minor,
+               tx_agg.purchases_month_minor,
                COALESCE((
-                   SELECT SUM(
-                       CASE WHEN document_type = 'invoice'
-                            THEN grand_total_minor ELSE -grand_total_minor END
-                   ) FROM transactions
+                   SELECT SUM(amount_minor) FROM expenses, bounds
                    WHERE business_id = $1
-                     AND document_type IN ('invoice', 'sales_return')
-                     AND status = 'finalized'
-                     AND transaction_date = (NOW() AT TIME ZONE 'Asia/Kolkata')::DATE
-               ), 0)::BIGINT AS sales_today_minor,
-               COALESCE((
-                   SELECT SUM(
-                       CASE WHEN document_type = 'invoice'
-                            THEN grand_total_minor ELSE -grand_total_minor END
-                   ) FROM transactions
-                   WHERE business_id = $1
-                     AND document_type IN ('invoice', 'sales_return')
-                     AND status = 'finalized'
-                     AND transaction_date >= date_trunc(
-                         'month', NOW() AT TIME ZONE 'Asia/Kolkata'
-                     )::DATE
-               ), 0)::BIGINT AS sales_month_minor,
-               COALESCE((
-                   SELECT SUM(
-                       CASE WHEN document_type = 'purchase'
-                            THEN grand_total_minor ELSE -grand_total_minor END
-                   ) FROM transactions
-                   WHERE business_id = $1
-                     AND document_type IN ('purchase', 'purchase_return')
-                     AND status = 'finalized'
-                     AND transaction_date >= date_trunc(
-                         'month', NOW() AT TIME ZONE 'Asia/Kolkata'
-                     )::DATE
-               ), 0)::BIGINT AS purchases_month_minor,
-               COALESCE((
-                   SELECT SUM(amount_minor) FROM expenses
-                   WHERE business_id = $1
-                     AND expense_date >= date_trunc(
-                         'month', NOW() AT TIME ZONE 'Asia/Kolkata'
-                     )::DATE
+                     AND expense_date >= bounds.month_start
                ), 0)::BIGINT AS expenses_month_minor,
-               COALESCE((
-                   SELECT SUM(GREATEST(
-                       grand_total_minor - amount_paid_minor - amount_returned_minor, 0
-                   )) FROM transactions
-                   WHERE business_id = $1 AND document_type = 'invoice'
-                     AND status = 'finalized'
-               ), 0)::BIGINT AS receivables_minor,
-               COALESCE((
-                   SELECT SUM(GREATEST(
-                       grand_total_minor - amount_paid_minor - amount_returned_minor, 0
-                   )) FROM transactions
-                   WHERE business_id = $1 AND document_type = 'purchase'
-                     AND status = 'finalized'
-               ), 0)::BIGINT AS payables_minor,
-               COALESCE((
-                   SELECT SUM(
-                       CASE WHEN document_type = 'invoice' THEN tax_minor ELSE -tax_minor END
-                   ) FROM transactions
-                   WHERE business_id = $1
-                     AND document_type IN ('invoice', 'sales_return')
-                     AND status = 'finalized'
-                     AND transaction_date >= date_trunc(
-                         'month', NOW() AT TIME ZONE 'Asia/Kolkata'
-                     )::DATE
-               ), 0)::BIGINT AS output_tax_month_minor,
-               COALESCE((
-                   SELECT SUM(
-                       CASE WHEN document_type = 'purchase' THEN tax_minor ELSE -tax_minor END
-                   ) FROM transactions
-                   WHERE business_id = $1
-                     AND document_type IN ('purchase', 'purchase_return')
-                     AND status = 'finalized'
-                     AND transaction_date >= date_trunc(
-                         'month', NOW() AT TIME ZONE 'Asia/Kolkata'
-                     )::DATE
-               ), 0)::BIGINT AS input_tax_month_minor,
+               tx_agg.receivables_minor,
+               tx_agg.payables_minor,
+               tx_agg.output_tax_month_minor,
+               tx_agg.input_tax_month_minor,
                (
                    SELECT COUNT(*)::BIGINT
                    FROM items AS i
@@ -297,7 +287,8 @@ pub async fn report_summary(
                               <= i.low_stock_quantity)
                          OR COALESCE(stock.quantity_minor, 0) < 0
                      )
-               ) AS low_stock_items"#,
+               ) AS low_stock_items
+           FROM tx_agg"#,
     )
     .bind(member.business_id)
     .fetch_one(db)
@@ -316,7 +307,7 @@ pub async fn trial_balance(
     headers: HeaderMap,
 ) -> Result<Json<Vec<TrialBalanceRow>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let rows = sqlx::query_as::<_, TrialBalanceRow>(
         r#"SELECT a.id AS account_id, a.code, a.name, a.account_type,
                   COALESCE(tb.debit_minor, 0)::BIGINT AS debit_minor,
@@ -358,7 +349,7 @@ pub async fn financial_statements(
     Query(range): Query<ReportDateRange>,
 ) -> Result<Json<FinancialStatements>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     if range.from > range.to {
         return Err(bad_request("'from' must be on or before 'to'"));
     }
@@ -632,7 +623,7 @@ pub async fn sales_summary_json(
     Query(params): Query<SalesSummaryParams>,
 ) -> Result<Json<SalesSummaryReport>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let (from, to, _base, title, period_label) = resolve_summary_period(&params)?;
     let raw_rows = fetch_sales_summary_rows(db, member.business_id, from, to).await?;
 
@@ -705,7 +696,7 @@ pub async fn sales_summary_pdf(
     Query(params): Query<SalesSummaryParams>,
 ) -> Result<Response, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let (from, to, base_name, title, period_label) = resolve_summary_period(&params)?;
     let raw_rows = fetch_sales_summary_rows(db, member.business_id, from, to).await?;
 
@@ -767,7 +758,9 @@ pub async fn sales_summary_pdf(
         rows: pdf_rows,
     };
 
-    let bytes = render_summary_pdf(&summary);
+    let bytes = tokio::task::spawn_blocking(move || render_summary_pdf(&summary))
+        .await
+        .map_err(|_| internal_error("Failed to generate summary PDF"))?;
     let mut response = bytes.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -795,7 +788,7 @@ pub async fn sales_summary_csv(
     Query(params): Query<SalesSummaryParams>,
 ) -> Result<Response, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let (from, to, base_name, _title, _label) = resolve_summary_period(&params)?;
     let filename = format!("{base_name}.csv");
     let rows = fetch_sales_summary_rows(db, member.business_id, from, to).await?;
@@ -897,7 +890,7 @@ pub async fn gst_register_csv(
     Query(params): Query<GstRegisterParams>,
 ) -> Result<Response, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     if params.register != "sales" && params.register != "purchases" {
         return Err(bad_request("Register must be 'sales' or 'purchases'"));
     }

@@ -74,7 +74,7 @@ pub async fn create_payment(
     Json(input): Json<PaymentCreate>,
 ) -> Result<(StatusCode, Json<PaymentResponse>), ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_writer_member(db, &headers, &["owner", "admin", "accountant"]).await?;
+    let member = verified_writer_member(db, &state, &headers, &["owner", "admin", "accountant"]).await?;
     let idempotency_key = extract_idempotency_key(&headers)?;
 
     if input.amount_minor <= 0 {
@@ -319,7 +319,7 @@ pub async fn list_payments(
     headers: HeaderMap,
 ) -> Result<Json<Vec<PaymentSummary>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let payments = sqlx::query_as::<_, PaymentSummary>(
         r#"SELECT
                p.id,

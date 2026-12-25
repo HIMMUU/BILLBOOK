@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{
     Json,
@@ -21,7 +24,7 @@ use crate::{
         payment_account_code, post_journal_entry, proportional_return_amount, reserve_idempotency,
         split_gst, validate_payment_mode, write_audit_log,
     },
-    sales::{Invoice, InvoiceLineCreate, resolve_business_state},
+    documents::{Invoice, InvoiceLineCreate, resolve_business_state},
 };
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -130,7 +133,7 @@ pub async fn finalize_purchase(
     Json(input): Json<PurchaseCreate>,
 ) -> Result<(StatusCode, Json<Invoice>), ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_writer_member(db, &headers, &["owner", "admin", "accountant"]).await?;
+    let member = verified_writer_member(db, &state, &headers, &["owner", "admin", "accountant"]).await?;
     let idempotency_key = extract_idempotency_key(&headers)?;
     if input.lines.is_empty() {
         return Err(bad_request("Purchase must contain at least one line"));
@@ -183,6 +186,44 @@ pub async fn finalize_purchase(
     .await?;
 
     let business_state = resolve_business_state(&mut tx, member.business_id).await?;
+
+    let mut requested_item_ids: Vec<Uuid> = Vec::with_capacity(input.lines.len());
+    let mut seen_item_ids = HashSet::new();
+    for line in &input.lines {
+        let item_id = line
+            .item_id
+            .ok_or_else(|| bad_request("Purchase lines require a catalog item"))?;
+        if seen_item_ids.insert(item_id) {
+            requested_item_ids.push(item_id);
+        }
+    }
+
+    let item_rows = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            i64,
+            i32,
+        ),
+    >(
+        r#"SELECT id, name, description, hsn_sac, unit, purchase_price_minor, tax_rate_basis_points
+           FROM items
+           WHERE business_id = $1 AND deleted_at IS NULL AND id = ANY($2)"#,
+    )
+    .bind(member.business_id)
+    .bind(&requested_item_ids)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(database_error)?;
+    let item_map: HashMap<Uuid, _> = item_rows
+        .into_iter()
+        .map(|row| (row.0, (row.1, row.2, row.3, row.4, row.5, row.6)))
+        .collect();
+
     let mut subtotal_minor = 0_i64;
     let mut tax_minor = 0_i64;
     let mut cgst_minor = 0_i64;
@@ -194,20 +235,13 @@ pub async fn finalize_purchase(
         let item_id = line
             .item_id
             .ok_or_else(|| bad_request("Purchase lines require a catalog item"))?;
-        let item = sqlx::query_as::<_, (String, Option<String>, Option<String>, String, i64, i32)>(
-            r#"SELECT name, description, hsn_sac, unit, purchase_price_minor, tax_rate_basis_points
-               FROM items
-               WHERE id = $1 AND business_id = $2 AND deleted_at IS NULL"#,
-        )
-        .bind(item_id)
-        .bind(member.business_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(database_error)?
-        .ok_or_else(|| not_found("Item not found"))?;
-        let (item_name, description, hsn_sac, unit, default_price, default_tax) = item;
-        let unit_price_minor = line.unit_price_minor.unwrap_or(default_price);
-        let tax_rate_basis_points = line.tax_rate_basis_points.unwrap_or(default_tax);
+        let Some((item_name, description, hsn_sac, unit, default_price, default_tax)) =
+            item_map.get(&item_id)
+        else {
+            return Err(not_found("Item not found"));
+        };
+        let unit_price_minor = line.unit_price_minor.unwrap_or(*default_price);
+        let tax_rate_basis_points = line.tax_rate_basis_points.unwrap_or(*default_tax);
         let (net, line_tax, line_total) = calculate_invoice_line(
             line.quantity_minor,
             unit_price_minor,
@@ -235,11 +269,11 @@ pub async fn finalize_purchase(
             .ok_or_else(|| bad_request("Purchase discount exceeds the supported range"))?;
         line_values.push((
             item_id,
-            item_name,
-            description,
-            hsn_sac,
+            item_name.clone(),
+            description.clone(),
+            hsn_sac.clone(),
             line.quantity_minor,
-            unit,
+            unit.clone(),
             unit_price_minor,
             line.discount_minor,
             tax_rate_basis_points,
@@ -294,6 +328,23 @@ pub async fn finalize_purchase(
     .await
     .map_err(database_error)?;
 
+    let line_count = line_values.len();
+    let mut item_ids = Vec::with_capacity(line_count);
+    let mut item_names = Vec::with_capacity(line_count);
+    let mut descriptions = Vec::with_capacity(line_count);
+    let mut hsn_sacs = Vec::with_capacity(line_count);
+    let mut quantities = Vec::with_capacity(line_count);
+    let mut units = Vec::with_capacity(line_count);
+    let mut unit_prices = Vec::with_capacity(line_count);
+    let mut discounts = Vec::with_capacity(line_count);
+    let mut tax_rates = Vec::with_capacity(line_count);
+    let mut line_taxes = Vec::with_capacity(line_count);
+    let mut line_cgsts = Vec::with_capacity(line_count);
+    let mut line_sgsts = Vec::with_capacity(line_count);
+    let mut line_igsts = Vec::with_capacity(line_count);
+    let mut line_totals = Vec::with_capacity(line_count);
+    let mut sort_orders = Vec::with_capacity(line_count);
+
     for (
         sort_order,
         (
@@ -314,55 +365,85 @@ pub async fn finalize_purchase(
         ),
     ) in line_values.into_iter().enumerate()
     {
-        sqlx::query(
-            r#"INSERT INTO transaction_lines (
-                   transaction_id, item_id, item_name, description, hsn_sac,
-                   quantity_minor, unit, unit_price_minor, discount_minor,
-                   tax_rate_basis_points, tax_minor, cgst_minor, sgst_minor,
-                   igst_minor, line_total_minor, unit_cost_minor, sort_order
-               )
-               VALUES (
-                   $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
-               )"#,
-        )
-        .bind(purchase_id)
-        .bind(item_id)
-        .bind(item_name)
-        .bind(description)
-        .bind(hsn_sac)
-        .bind(quantity_minor)
-        .bind(unit)
-        .bind(unit_price_minor)
-        .bind(discount_minor)
-        .bind(tax_rate)
-        .bind(line_tax)
-        .bind(line_cgst)
-        .bind(line_sgst)
-        .bind(line_igst)
-        .bind(line_total)
-        .bind(unit_price_minor)
-        .bind(sort_order as i32)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
-
-        sqlx::query(
-            r#"INSERT INTO stock_ledger (
-                   business_id, item_id, movement_type, quantity_change_minor,
-                   rate_minor, transaction_id, created_by
-               )
-               VALUES ($1, $2, 'purchase', $3, $4, $5, $6)"#,
-        )
-        .bind(member.business_id)
-        .bind(item_id)
-        .bind(quantity_minor)
-        .bind(unit_price_minor)
-        .bind(purchase_id)
-        .bind(member.user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
+        item_ids.push(item_id);
+        item_names.push(item_name);
+        descriptions.push(description);
+        hsn_sacs.push(hsn_sac);
+        quantities.push(quantity_minor);
+        units.push(unit);
+        unit_prices.push(unit_price_minor);
+        discounts.push(discount_minor);
+        tax_rates.push(tax_rate);
+        line_taxes.push(line_tax);
+        line_cgsts.push(line_cgst);
+        line_sgsts.push(line_sgst);
+        line_igsts.push(line_igst);
+        line_totals.push(line_total);
+        sort_orders.push(sort_order as i32);
     }
+
+    sqlx::query(
+        r#"INSERT INTO transaction_lines (
+               transaction_id, item_id, item_name, description, hsn_sac,
+               quantity_minor, unit, unit_price_minor, discount_minor,
+               tax_rate_basis_points, tax_minor, cgst_minor, sgst_minor,
+               igst_minor, line_total_minor, unit_cost_minor, sort_order
+           )
+           SELECT
+               $1, item_id, item_name, description, hsn_sac,
+               quantity_minor, unit, unit_price_minor, discount_minor,
+               tax_rate_basis_points, tax_minor, cgst_minor, sgst_minor,
+               igst_minor, line_total_minor, unit_price_minor, sort_order
+           FROM UNNEST(
+               $2::UUID[], $3::TEXT[], $4::TEXT[], $5::TEXT[],
+               $6::BIGINT[], $7::TEXT[], $8::BIGINT[], $9::BIGINT[],
+               $10::INTEGER[], $11::BIGINT[], $12::BIGINT[], $13::BIGINT[],
+               $14::BIGINT[], $15::BIGINT[], $16::INTEGER[]
+           ) AS t(
+               item_id, item_name, description, hsn_sac,
+               quantity_minor, unit, unit_price_minor, discount_minor,
+               tax_rate_basis_points, tax_minor, cgst_minor, sgst_minor,
+               igst_minor, line_total_minor, sort_order
+           )"#,
+    )
+    .bind(purchase_id)
+    .bind(&item_ids)
+    .bind(&item_names)
+    .bind(&descriptions)
+    .bind(&hsn_sacs)
+    .bind(&quantities)
+    .bind(&units)
+    .bind(&unit_prices)
+    .bind(&discounts)
+    .bind(&tax_rates)
+    .bind(&line_taxes)
+    .bind(&line_cgsts)
+    .bind(&line_sgsts)
+    .bind(&line_igsts)
+    .bind(&line_totals)
+    .bind(&sort_orders)
+    .execute(&mut *tx)
+    .await
+    .map_err(database_error)?;
+
+    sqlx::query(
+        r#"INSERT INTO stock_ledger (
+               business_id, item_id, movement_type, quantity_change_minor,
+               rate_minor, transaction_id, created_by
+           )
+           SELECT $1, item_id, 'purchase', quantity_minor, rate_minor, $4, $5
+           FROM UNNEST($2::UUID[], $3::BIGINT[], $6::BIGINT[])
+               AS t(item_id, quantity_minor, rate_minor)"#,
+    )
+    .bind(member.business_id)
+    .bind(&item_ids)
+    .bind(&quantities)
+    .bind(purchase_id)
+    .bind(member.user_id)
+    .bind(&unit_prices)
+    .execute(&mut *tx)
+    .await
+    .map_err(database_error)?;
 
     let pay_account = payment_account_code(payment_mode);
     post_journal_entry(
@@ -504,7 +585,7 @@ pub async fn list_purchase_returnable_lines(
     AxumPath(purchase_id): AxumPath<Uuid>,
 ) -> Result<Json<Vec<PurchaseReturnableLine>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let purchase_exists = sqlx::query_scalar::<_, bool>(
         r#"SELECT EXISTS(
                SELECT 1 FROM transactions
@@ -544,7 +625,7 @@ pub async fn create_purchase_return(
     Json(input): Json<PurchaseReturnCreate>,
 ) -> Result<(StatusCode, Json<Invoice>), ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_writer_member(db, &headers, &["owner", "admin", "accountant"]).await?;
+    let member = verified_writer_member(db, &state, &headers, &["owner", "admin", "accountant"]).await?;
     let idempotency_key = extract_idempotency_key(&headers)?;
     if input.lines.is_empty() {
         return Err(bad_request("Return must contain at least one line"));
@@ -768,6 +849,20 @@ pub async fn create_purchase_return(
     .await
     .map_err(database_error)?;
 
+    let ret_count = return_line_values.len();
+    let mut source_line_ids = Vec::with_capacity(ret_count);
+    let mut ret_item_ids = Vec::with_capacity(ret_count);
+    let mut ret_qtys = Vec::with_capacity(ret_count);
+    let mut neg_ret_qtys = Vec::with_capacity(ret_count);
+    let mut ret_rates = Vec::with_capacity(ret_count);
+    let mut ret_subtotals = Vec::with_capacity(ret_count);
+    let mut ret_discounts = Vec::with_capacity(ret_count);
+    let mut ret_taxes = Vec::with_capacity(ret_count);
+    let mut ret_cgsts = Vec::with_capacity(ret_count);
+    let mut ret_sgsts = Vec::with_capacity(ret_count);
+    let mut ret_igsts = Vec::with_capacity(ret_count);
+    let mut ret_totals = Vec::with_capacity(ret_count);
+
     for (
         source_line_id,
         item_id,
@@ -782,46 +877,73 @@ pub async fn create_purchase_return(
         line_total,
     ) in return_line_values
     {
-        sqlx::query(
-            r#"INSERT INTO purchase_return_lines (
-                   purchase_return_id, source_line_id, item_id, quantity_minor,
-                   subtotal_minor, discount_minor, tax_minor, cgst_minor,
-                   sgst_minor, igst_minor, total_minor
-               )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
-        )
-        .bind(purchase_return_id)
-        .bind(source_line_id)
-        .bind(item_id)
-        .bind(quantity_minor)
-        .bind(line_subtotal)
-        .bind(line_discount)
-        .bind(line_tax)
-        .bind(line_cgst)
-        .bind(line_sgst)
-        .bind(line_igst)
-        .bind(line_total)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
-
-        sqlx::query(
-            r#"INSERT INTO stock_ledger (
-                   business_id, item_id, movement_type, quantity_change_minor,
-                   rate_minor, transaction_id, created_by
-               )
-               VALUES ($1, $2, 'purchase_return', $3, $4, $5, $6)"#,
-        )
-        .bind(member.business_id)
-        .bind(item_id)
-        .bind(-quantity_minor)
-        .bind(unit_price_minor)
-        .bind(return_transaction_id)
-        .bind(member.user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
+        source_line_ids.push(source_line_id);
+        ret_item_ids.push(item_id);
+        ret_qtys.push(quantity_minor);
+        neg_ret_qtys.push(-quantity_minor);
+        ret_rates.push(unit_price_minor);
+        ret_subtotals.push(line_subtotal);
+        ret_discounts.push(line_discount);
+        ret_taxes.push(line_tax);
+        ret_cgsts.push(line_cgst);
+        ret_sgsts.push(line_sgst);
+        ret_igsts.push(line_igst);
+        ret_totals.push(line_total);
     }
+
+    sqlx::query(
+        r#"INSERT INTO purchase_return_lines (
+               purchase_return_id, source_line_id, item_id, quantity_minor,
+               subtotal_minor, discount_minor, tax_minor, cgst_minor,
+               sgst_minor, igst_minor, total_minor
+           )
+           SELECT
+               $1, source_line_id, item_id, quantity_minor,
+               subtotal_minor, discount_minor, tax_minor, cgst_minor,
+               sgst_minor, igst_minor, total_minor
+           FROM UNNEST(
+               $2::UUID[], $3::UUID[], $4::BIGINT[],
+               $5::BIGINT[], $6::BIGINT[], $7::BIGINT[],
+               $8::BIGINT[], $9::BIGINT[], $10::BIGINT[], $11::BIGINT[]
+           ) AS t(
+               source_line_id, item_id, quantity_minor,
+               subtotal_minor, discount_minor, tax_minor,
+               cgst_minor, sgst_minor, igst_minor, total_minor
+           )"#,
+    )
+    .bind(purchase_return_id)
+    .bind(&source_line_ids)
+    .bind(&ret_item_ids)
+    .bind(&ret_qtys)
+    .bind(&ret_subtotals)
+    .bind(&ret_discounts)
+    .bind(&ret_taxes)
+    .bind(&ret_cgsts)
+    .bind(&ret_sgsts)
+    .bind(&ret_igsts)
+    .bind(&ret_totals)
+    .execute(&mut *tx)
+    .await
+    .map_err(database_error)?;
+
+    sqlx::query(
+        r#"INSERT INTO stock_ledger (
+               business_id, item_id, movement_type, quantity_change_minor,
+               rate_minor, transaction_id, created_by
+           )
+           SELECT $1, item_id, 'purchase_return', quantity_minor, rate_minor, $4, $5
+           FROM UNNEST($2::UUID[], $3::BIGINT[], $6::BIGINT[])
+               AS t(item_id, quantity_minor, rate_minor)"#,
+    )
+    .bind(member.business_id)
+    .bind(&ret_item_ids)
+    .bind(&neg_ret_qtys)
+    .bind(return_transaction_id)
+    .bind(member.user_id)
+    .bind(&ret_rates)
+    .execute(&mut *tx)
+    .await
+    .map_err(database_error)?;
 
     sqlx::query(
         r#"UPDATE transactions

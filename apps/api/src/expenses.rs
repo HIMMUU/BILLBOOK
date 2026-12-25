@@ -53,7 +53,7 @@ pub async fn create_expense(
     Json(input): Json<ExpenseCreate>,
 ) -> Result<(StatusCode, Json<ExpenseResponse>), ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_writer_member(db, &headers, &["owner", "admin", "accountant"]).await?;
+    let member = verified_writer_member(db, &state, &headers, &["owner", "admin", "accountant"]).await?;
     let idempotency_key = extract_idempotency_key(&headers)?;
 
     if input.amount_minor <= 0 {
@@ -122,24 +122,21 @@ pub async fn create_expense(
     .await
     .map_err(database_error)?;
 
-    for (account_id, debit_minor, credit_minor) in [
-        (input.account_id, input.amount_minor, 0_i64),
-        (payment_account_id, 0_i64, input.amount_minor),
-    ] {
-        sqlx::query(
-            r#"INSERT INTO journal_lines (
-                   journal_entry_id, account_id, debit_minor, credit_minor
-               )
-               VALUES ($1, $2, $3, $4)"#,
-        )
-        .bind(journal_entry_id)
-        .bind(account_id)
-        .bind(debit_minor)
-        .bind(credit_minor)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
-    }
+    sqlx::query(
+        r#"INSERT INTO journal_lines (
+               journal_entry_id, account_id, debit_minor, credit_minor
+           )
+           SELECT $1, account_id, debit_minor, credit_minor
+           FROM UNNEST($2::UUID[], $3::BIGINT[], $4::BIGINT[])
+               AS t(account_id, debit_minor, credit_minor)"#,
+    )
+    .bind(journal_entry_id)
+    .bind(&[input.account_id, payment_account_id][..])
+    .bind(&[input.amount_minor, 0_i64][..])
+    .bind(&[0_i64, input.amount_minor][..])
+    .execute(&mut *tx)
+    .await
+    .map_err(database_error)?;
 
     let expense_id = sqlx::query_scalar::<_, Uuid>(
         r#"INSERT INTO expenses (
@@ -210,7 +207,7 @@ pub async fn list_expenses(
     headers: HeaderMap,
 ) -> Result<Json<Vec<ExpenseResponse>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let expenses = sqlx::query_as::<_, ExpenseResponse>(
         r#"SELECT e.id, e.account_id, a.name AS account_name,
                   e.amount_minor, e.expense_date, e.payment_mode, e.description

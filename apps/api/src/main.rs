@@ -1,5 +1,6 @@
 mod auth;
 mod businesses;
+mod documents;
 mod error;
 mod expenses;
 mod helpers;
@@ -8,17 +9,22 @@ mod parties;
 mod payments;
 mod pdf;
 mod purchases;
+mod quotations;
 mod reports;
 mod sales;
+mod sales_returns;
 
 use std::{path::Path, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderValue, Method},
+    extract::{DefaultBodyLimit, Request, State},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use jsonwebtoken::{DecodingKey, EncodingKey};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
 use tower_http::{
@@ -27,8 +33,9 @@ use tower_http::{
 };
 use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
+use uuid::Uuid;
 
-use crate::error::{ApiError, AppState, database_error};
+use crate::error::{ApiError, AppState, AuthRateLimiter, database_error};
 
 #[derive(Clone, Serialize, ToSchema)]
 struct HealthResponse {
@@ -45,6 +52,7 @@ struct HealthResponse {
         auth::refresh,
         auth::logout,
         businesses::list_businesses,
+        businesses::get_business,
         businesses::create_business,
         businesses::update_business,
         parties::create_party,
@@ -56,18 +64,18 @@ struct HealthResponse {
         items::list_items,
         items::list_inventory,
         items::list_accounts,
-        sales::create_quotation,
-        sales::list_quotations,
-        sales::convert_quotation_to_invoice,
+        quotations::create_quotation,
+        quotations::list_quotations,
+        quotations::convert_quotation_to_invoice,
         sales::finalize_invoice,
-        sales::get_document_detail,
-        sales::get_document_pdf,
+        documents::get_document_detail,
+        documents::get_document_pdf,
         purchases::finalize_purchase,
         purchases::list_purchase_returnable_lines,
         purchases::create_purchase_return,
-        sales::list_sales_returnable_lines,
-        sales::create_sales_return,
-        sales::list_transactions,
+        sales_returns::list_sales_returnable_lines,
+        sales_returns::create_sales_return,
+        documents::list_transactions,
         payments::create_payment,
         payments::list_payments,
         expenses::create_expense,
@@ -98,22 +106,22 @@ struct HealthResponse {
         items::ItemCreate,
         items::StockSummary,
         items::Account,
-        sales::Invoice,
-        sales::InvoiceCreate,
-        sales::InvoiceLineCreate,
-        sales::ConvertQuotationRequest,
-        sales::DocumentBankDetails,
-        sales::DocumentPaymentDetail,
-        sales::DocumentDetail,
-        sales::DocumentLineDetail,
-        sales::DocumentPartyDetail,
+        documents::Invoice,
+        documents::InvoiceCreate,
+        documents::InvoiceLineCreate,
+        quotations::ConvertQuotationRequest,
+        documents::DocumentBankDetails,
+        documents::DocumentPaymentDetail,
+        documents::DocumentDetail,
+        documents::DocumentLineDetail,
+        documents::DocumentPartyDetail,
         purchases::PurchaseCreate,
         purchases::PurchaseReturnLineCreate,
         purchases::PurchaseReturnCreate,
         purchases::PurchaseReturnableLine,
-        sales::SalesReturnLineCreate,
-        sales::SalesReturnCreate,
-        sales::SalesReturnableLine,
+        sales_returns::SalesReturnLineCreate,
+        sales_returns::SalesReturnCreate,
+        sales_returns::SalesReturnableLine,
         payments::PaymentAllocationCreate,
         payments::PaymentCreate,
         payments::PaymentResponse,
@@ -126,7 +134,7 @@ struct HealthResponse {
         reports::StatementLine,
         reports::SalesSummaryEntry,
         reports::SalesSummaryReport,
-        sales::TransactionSummary
+        documents::TransactionSummary
     )),
     info(title = "BillBook API", version = "0.1.0")
 )]
@@ -146,15 +154,27 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn database_health(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn database_health(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.db.as_ref().ok_or_else(|| {
-        (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": "PostgreSQL is unavailable",
-                "detail": state.db_error.as_deref()
-            })),
-        )
+        if state.is_production {
+            tracing::error!(detail = ?state.db_error, "database health check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "PostgreSQL is unavailable"
+                })),
+            )
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "PostgreSQL is unavailable",
+                    "detail": state.db_error.as_deref()
+                })),
+            )
+        }
     })?;
     sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(db)
@@ -164,6 +184,142 @@ async fn database_health(State(state): State<Arc<AppState>>) -> Result<Json<serd
         "status": "ok",
         "database": "connected"
     })))
+}
+
+async fn request_id_middleware(mut request: Request, next: Next) -> Response {
+    let header_name = HeaderName::from_static("x-request-id");
+    let request_id = request
+        .headers()
+        .get(&header_name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128 && value.is_ascii())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        request.headers_mut().insert(header_name.clone(), value);
+    }
+    let mut response = next.run(request).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(header_name, value);
+    }
+    response
+}
+
+async fn security_headers_middleware(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    response
+}
+
+async fn timeout_middleware(request: Request, next: Next) -> Response {
+    match tokio::time::timeout(Duration::from_secs(30), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "Request timed out. Please try again." })),
+        )
+            .into_response(),
+    }
+}
+
+async fn connect_database_with_retry(database_url: &str) -> (Option<sqlx::PgPool>, Option<String>) {
+    let normalized = normalize_postgres_url(database_url);
+    let backoffs = [1_u64, 2, 4, 6, 8];
+    let mut last_error = String::new();
+
+    for (idx, delay_secs) in backoffs.iter().enumerate() {
+        let attempt = idx + 1;
+        match PgPoolOptions::new()
+            .min_connections(0)
+            .max_connections(10)
+            .acquire_timeout(Duration::from_secs(10))
+            .idle_timeout(Duration::from_secs(300))
+            .connect(&normalized)
+            .await
+        {
+            Ok(pool) => match sqlx::migrate!("./migrations").run(&pool).await {
+                Ok(()) => {
+                    tracing::info!(attempt, "database connected and migrations verified");
+                    return (Some(pool), None);
+                }
+                Err(error) => {
+                    last_error = format!("migrations: {error}");
+                    tracing::warn!(attempt, error = %error, "database migration attempt failed");
+                }
+            },
+            Err(error) => {
+                last_error = format!("connection: {error}");
+                tracing::warn!(attempt, error = %error, "PostgreSQL connection attempt failed");
+            }
+        }
+        if attempt < backoffs.len() {
+            tokio::time::sleep(Duration::from_secs(*delay_secs)).await;
+        }
+    }
+
+    tracing::error!(error = %last_error, "PostgreSQL unavailable after retries; database routes disabled");
+    (None, Some(last_error))
+}
+
+fn spawn_maintenance_task(pool: sqlx::PgPool) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
+        // Skip immediate startup tick so cold boot stays lightweight.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            match sqlx::query(
+                r#"DELETE FROM refresh_sessions
+                   WHERE (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '30 days')
+                      OR expires_at < NOW() - INTERVAL '30 days'"#,
+            )
+            .execute(&pool)
+            .await
+            {
+                Ok(result) => {
+                    tracing::info!(
+                        deleted = result.rows_affected(),
+                        "pruned stale refresh sessions"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to prune refresh sessions");
+                }
+            }
+            match sqlx::query(
+                r#"DELETE FROM idempotency_records
+                   WHERE created_at < NOW() - INTERVAL '14 days'"#,
+            )
+            .execute(&pool)
+            .await
+            {
+                Ok(result) => {
+                    tracing::info!(
+                        deleted = result.rows_affected(),
+                        "pruned stale idempotency records"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to prune idempotency records");
+                }
+            }
+        }
+    });
 }
 
 fn normalize_postgres_url(database_url: &str) -> String {
@@ -195,43 +351,42 @@ async fn main() {
     if jwt_secret.len() < 32 {
         panic!("JWT_SECRET must be at least 32 bytes");
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "billbook_api=debug,tower_http=debug".into()),
-        )
-        .init();
+    let is_production = std::env::var("BILLBOOK_ENV")
+        .is_ok_and(|environment| environment.eq_ignore_ascii_case("production"));
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "api=info,billbook_api=debug,tower_http=info".into());
+    if is_production {
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(env_filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
 
     let (db, db_error) = if let Ok(database_url) = std::env::var("DATABASE_URL") {
-        let database_url = normalize_postgres_url(&database_url);
-        match PgPoolOptions::new()
-            .max_connections(10)
-            .acquire_timeout(Duration::from_secs(3))
-            .connect(&database_url)
-            .await
-        {
-            Ok(pool) => {
-                sqlx::migrate!("./migrations")
-                    .run(&pool)
-                    .await
-                    .unwrap_or_else(|error| panic!("database migrations failed: {error}"));
-                tracing::info!("database migrations verified");
-                (Some(pool), None)
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "PostgreSQL unavailable; database routes disabled");
-                (None, Some(format!("connection: {error}")))
-            }
-        }
+        connect_database_with_retry(&database_url).await
     } else {
         tracing::warn!("DATABASE_URL is not set; database routes disabled");
         (None, Some("DATABASE_URL is not set".to_owned()))
     };
 
-    let state = Arc::new(AppState { db, db_error });
+    if let Some(pool) = db.as_ref() {
+        spawn_maintenance_task(pool.clone());
+    }
 
-    let is_production = std::env::var("BILLBOOK_ENV")
-        .is_ok_and(|environment| environment.eq_ignore_ascii_case("production"));
+    let jwt_encoding_key = Arc::new(EncodingKey::from_secret(jwt_secret.as_bytes()));
+    let jwt_decoding_key = Arc::new(DecodingKey::from_secret(jwt_secret.as_bytes()));
+    let state = Arc::new(AppState {
+        db,
+        db_error,
+        jwt_encoding_key,
+        jwt_decoding_key,
+        is_production,
+        auth_limiter: AuthRateLimiter::new(20, Duration::from_secs(60)),
+    });
+
     let mut allowed_origins = Vec::new();
     if !is_production {
         allowed_origins.extend([
@@ -261,7 +416,17 @@ async fn main() {
             Method::PATCH,
             Method::DELETE,
         ])
-        .allow_headers(tower_http::cors::Any);
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-business-id"),
+            HeaderName::from_static("idempotency-key"),
+            HeaderName::from_static("x-request-id"),
+        ])
+        .expose_headers([
+            header::CONTENT_DISPOSITION,
+            HeaderName::from_static("x-request-id"),
+        ]);
 
     let app = Router::new()
         .route("/healthz", get(health))
@@ -275,7 +440,10 @@ async fn main() {
             "/api/v1/businesses",
             get(businesses::list_businesses).post(businesses::create_business),
         )
-        .route("/api/v1/businesses/{business_id}", put(businesses::update_business))
+        .route(
+            "/api/v1/businesses/{business_id}",
+            get(businesses::get_business).put(businesses::update_business),
+        )
         .route(
             "/api/v1/parties",
             get(parties::list_parties).post(parties::create_party),
@@ -288,14 +456,20 @@ async fn main() {
         .route("/api/v1/accounts", get(items::list_accounts))
         .route(
             "/api/v1/quotations",
-            get(sales::list_quotations).post(sales::create_quotation),
+            get(quotations::list_quotations).post(quotations::create_quotation),
         )
         .route(
             "/api/v1/quotations/{quotation_id}/convert",
-            post(sales::convert_quotation_to_invoice),
+            post(quotations::convert_quotation_to_invoice),
         )
-        .route("/api/v1/documents/{document_id}", get(sales::get_document_detail))
-        .route("/api/v1/documents/{document_id}/pdf", get(sales::get_document_pdf))
+        .route(
+            "/api/v1/documents/{document_id}",
+            get(documents::get_document_detail),
+        )
+        .route(
+            "/api/v1/documents/{document_id}/pdf",
+            get(documents::get_document_pdf),
+        )
         .route("/api/v1/invoices/finalize", post(sales::finalize_invoice))
         .route("/api/v1/purchases/finalize", post(purchases::finalize_purchase))
         .route(
@@ -305,10 +479,13 @@ async fn main() {
         .route("/api/v1/purchases/returns", post(purchases::create_purchase_return))
         .route(
             "/api/v1/invoices/{invoice_id}/returnable-lines",
-            get(sales::list_sales_returnable_lines),
+            get(sales_returns::list_sales_returnable_lines),
         )
-        .route("/api/v1/invoices/returns", post(sales::create_sales_return))
-        .route("/api/v1/transactions", get(sales::list_transactions))
+        .route(
+            "/api/v1/invoices/returns",
+            post(sales_returns::create_sales_return),
+        )
+        .route("/api/v1/transactions", get(documents::list_transactions))
         .route(
             "/api/v1/payments",
             get(payments::list_payments).post(payments::create_payment),
@@ -330,8 +507,11 @@ async fn main() {
         .merge(SwaggerUi::new("/docs").url("/openapi.json", ApiDoc::openapi()))
         .with_state(state)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn(timeout_middleware))
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(cors)
-        .layer(TraceLayer::new_for_http());
+        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(request_id_middleware));
 
     let address = std::env::var("API_ADDRESS").unwrap_or_else(|_| {
         let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_owned());
@@ -617,5 +797,18 @@ mod tests {
         assert!(validate_ifsc("HDFC1001234").is_err());
         assert!(validate_ifsc("SHORT").is_err());
         assert_eq!(decode_base64("SGVsbG8=").as_deref(), Some(&b"Hello"[..]));
+    }
+
+    #[test]
+    fn rate_limiter_enforces_window_and_pagination_clamps() {
+        let limiter = crate::error::AuthRateLimiter::new(2, std::time::Duration::from_secs(60));
+        assert!(limiter.allow("login:1.2.3.4"));
+        assert!(limiter.allow("login:1.2.3.4"));
+        assert!(!limiter.allow("login:1.2.3.4"));
+        assert!(limiter.allow("login:5.6.7.8"));
+
+        assert_eq!(crate::helpers::normalize_pagination(None, None), (100, 0));
+        assert_eq!(crate::helpers::normalize_pagination(Some(0), Some(-5)), (1, 0));
+        assert_eq!(crate::helpers::normalize_pagination(Some(9999), Some(20)), (500, 20));
     }
 }

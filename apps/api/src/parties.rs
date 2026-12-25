@@ -13,8 +13,8 @@ use crate::{
     auth::{verified_business_member, verified_writer_member},
     error::{ApiError, AppState, bad_request, database_error, not_found, service_unavailable},
     helpers::{
-        AuditLogEntry, indian_state_name, state_code_from_name, validate_gstin, validate_pincode,
-        validate_state_code, write_audit_log,
+        AuditLogEntry, indian_state_name, normalize_pagination, state_code_from_name,
+        validate_gstin, validate_pincode, validate_state_code, write_audit_log,
     },
 };
 
@@ -130,6 +130,8 @@ pub struct PartyCreate {
 #[derive(Deserialize)]
 pub struct PartyListQuery {
     pub q: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 struct ValidatedParty {
@@ -235,6 +237,7 @@ pub async fn create_party(
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     let member = verified_writer_member(
         db,
+        &state,
         &headers,
         &["owner", "admin", "salesperson", "accountant"],
     )
@@ -302,6 +305,7 @@ pub async fn update_party(
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     let member = verified_writer_member(
         db,
+        &state,
         &headers,
         &["owner", "admin", "salesperson", "accountant"],
     )
@@ -379,7 +383,11 @@ pub async fn update_party(
 #[utoipa::path(
     get,
     path = "/api/v1/parties",
-    params(("q" = Option<String>, Query, description = "Optional search filter on name, contact, phone, email, or GSTIN")),
+    params(
+        ("q" = Option<String>, Query, description = "Optional search filter on name, contact, phone, email, or GSTIN"),
+        ("limit" = Option<i64>, Query, description = "Page size (default 100, max 500)"),
+        ("offset" = Option<i64>, Query, description = "Offset for pagination (default 0)")
+    ),
     responses((status = 200, description = "List parties", body = [Party]))
 )]
 pub async fn list_parties(
@@ -388,7 +396,8 @@ pub async fn list_parties(
     Query(query): Query<PartyListQuery>,
 ) -> Result<Json<Vec<Party>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
+    let (limit, offset) = normalize_pagination(query.limit, query.offset);
     let search = query
         .q
         .as_deref()
@@ -407,10 +416,13 @@ pub async fn list_parties(
                   OR COALESCE(phone, '') ILIKE $2
                   OR COALESCE(email, '') ILIKE $2
                   OR COALESCE(gstin, '') ILIKE $2)
-           ORDER BY name"#,
+           ORDER BY name
+           LIMIT $3 OFFSET $4"#,
     )
     .bind(member.business_id)
     .bind(search)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(db)
     .await
     .map_err(database_error)?;
@@ -429,7 +441,7 @@ pub async fn party_ledger(
     AxumPath(party_id): AxumPath<Uuid>,
 ) -> Result<Json<Vec<PartyLedgerEntry>>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
-    let member = verified_business_member(db, &headers).await?;
+    let member = verified_business_member(db, &state, &headers).await?;
     let party_exists = sqlx::query_scalar::<_, bool>(
         r#"SELECT EXISTS(
                SELECT 1 FROM parties
