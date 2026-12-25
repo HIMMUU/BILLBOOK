@@ -15,9 +15,12 @@ use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::error::{
-    ApiError, AppState, bad_request, conflict, database_error, forbidden, internal_error,
-    service_unavailable, too_many_requests, unauthorized,
+use crate::{
+    error::{
+        ApiError, AppState, bad_request, conflict, database_error, forbidden, internal_error,
+        service_unavailable, too_many_requests, unauthorized,
+    },
+    resilience::{extract_client_ip, is_transient_db_error},
 };
 
 const MAX_PASSWORD_BYTES: usize = 128;
@@ -66,26 +69,13 @@ pub struct MemberContext {
 }
 
 fn client_rate_key(headers: &HeaderMap, action: &str) -> String {
-    let ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("unknown");
-    format!("{action}:{ip}")
+    format!("{action}:{}", extract_client_ip(headers))
 }
 
 fn check_auth_rate_limit(state: &AppState, headers: &HeaderMap, action: &str) -> Result<(), ApiError> {
     let key = client_rate_key(headers, action);
     if !state.auth_limiter.allow(&key) {
+        state.metrics.record_rate_limited();
         return Err(too_many_requests(
             "Too many authentication attempts. Please wait a minute and try again.",
         ));
@@ -182,13 +172,24 @@ fn header_business_id(headers: &HeaderMap) -> Result<Uuid, ApiError> {
         .ok_or_else(|| bad_request("X-Business-ID header is required"))
 }
 
-/// Single-round-trip user + membership check (avoids 2 sequential WAN queries).
+/// Single-round-trip user + membership check protected by the DB circuit breaker.
 async fn fetch_member_role(
     db: &PgPool,
+    state: &AppState,
     user_id: Uuid,
     business_id: Uuid,
 ) -> Result<String, ApiError> {
-    let row = sqlx::query_as::<_, (Option<String>,)>(
+    if !state.db_breaker.allow_request() {
+        state.metrics.record_circuit_open();
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Database is temporarily unavailable. Please retry in a few seconds."
+            })),
+        ));
+    }
+
+    let result = sqlx::query_as::<_, (Option<String>,)>(
         r#"SELECT m.role
            FROM users AS u
            LEFT JOIN memberships AS m
@@ -200,8 +201,20 @@ async fn fetch_member_role(
     .bind(user_id)
     .bind(business_id)
     .fetch_optional(db)
-    .await
-    .map_err(database_error)?;
+    .await;
+
+    let row = match result {
+        Ok(row) => {
+            state.db_breaker.record_success();
+            row
+        }
+        Err(err) => {
+            if is_transient_db_error(&err) {
+                state.db_breaker.record_failure();
+            }
+            return Err(database_error(err));
+        }
+    };
 
     match row {
         None => Err(unauthorized("Access token user is no longer active")),
@@ -217,7 +230,7 @@ pub async fn verified_business_member(
 ) -> Result<MemberContext, ApiError> {
     let user_id = decode_access_user_id(state, headers)?;
     let business_id = header_business_id(headers)?;
-    let _role = fetch_member_role(db, user_id, business_id).await?;
+    let _role = fetch_member_role(db, state, user_id, business_id).await?;
     Ok(MemberContext {
         business_id,
         user_id,
@@ -232,7 +245,7 @@ pub async fn verified_writer_member(
 ) -> Result<MemberContext, ApiError> {
     let user_id = decode_access_user_id(state, headers)?;
     let business_id = header_business_id(headers)?;
-    let role = fetch_member_role(db, user_id, business_id).await?;
+    let role = fetch_member_role(db, state, user_id, business_id).await?;
     if allowed_roles.contains(&role.as_str()) {
         Ok(MemberContext {
             business_id,

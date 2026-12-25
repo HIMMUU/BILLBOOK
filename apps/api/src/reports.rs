@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-#[derive(Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct ReportSummary {
     pub sales_today_minor: i64,
     pub sales_month_minor: i64,
@@ -203,6 +203,12 @@ pub async fn report_summary(
 ) -> Result<Json<ReportSummary>, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     let member = verified_business_member(db, &state, &headers).await?;
+    if let Some(cached) = state
+        .cache
+        .get_json::<ReportSummary>(member.business_id, "report_summary")
+    {
+        return Ok(Json(cached));
+    }
     let summary = sqlx::query_as::<_, ReportSummary>(
         r#"WITH bounds AS (
                SELECT
@@ -295,6 +301,9 @@ pub async fn report_summary(
     .fetch_one(db)
     .await
     .map_err(database_error)?;
+    state
+        .cache
+        .set_json(member.business_id, "report_summary", &summary);
     Ok(Json(summary))
 }
 
@@ -760,9 +769,22 @@ pub async fn sales_summary_pdf(
         style: InvoiceStyle::from_json(Some(&biz.invoice_style)),
     };
 
+    let _pdf_permit = state.pdf_semaphore.clone().try_acquire_owned().map_err(|_| {
+        state.metrics.record_load_shed();
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "PDF renderer is busy. Please retry in a second."
+            })),
+        )
+    })?;
+    let render_started = std::time::Instant::now();
     let bytes = tokio::task::spawn_blocking(move || render_summary_pdf(&summary))
         .await
         .map_err(|_| internal_error("Failed to generate summary PDF"))?;
+    state
+        .metrics
+        .record_pdf_render(render_started.elapsed().as_millis() as u64);
     let mut response = bytes.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,

@@ -1,56 +1,21 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use axum::{Json, http::StatusCode};
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
+
+use crate::{
+    cache::TtlCache,
+    config::AppConfig,
+    jobs::JobQueue,
+    resilience::{CircuitBreaker, ShutdownState, SlidingWindowLimiter},
+    telemetry::Metrics,
+};
 
 pub type ApiError = (StatusCode, Json<serde_json::Value>);
-
-#[derive(Clone)]
-pub struct AuthRateLimiter {
-    buckets: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
-    max_requests: usize,
-    window: Duration,
-}
-
-impl AuthRateLimiter {
-    pub fn new(max_requests: usize, window: Duration) -> Self {
-        Self {
-            buckets: Arc::new(Mutex::new(HashMap::new())),
-            max_requests,
-            window,
-        }
-    }
-
-    pub fn allow(&self, key: &str) -> bool {
-        let now = Instant::now();
-        let cutoff = now.checked_sub(self.window).unwrap_or(now);
-        let mut map = match self.buckets.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        // Periodically prune stale buckets to keep memory bounded
-        if map.len() > 2_000 {
-            map.retain(|_, hits| {
-                hits.retain(|&ts| ts > cutoff);
-                !hits.is_empty()
-            });
-        }
-
-        let hits = map.entry(key.to_owned()).or_default();
-        hits.retain(|&ts| ts > cutoff);
-        if hits.len() >= self.max_requests {
-            return false;
-        }
-        hits.push(now);
-        true
-    }
-}
+#[cfg(test)]
+pub type AuthRateLimiter = SlidingWindowLimiter;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -59,7 +24,16 @@ pub struct AppState {
     pub jwt_encoding_key: Arc<EncodingKey>,
     pub jwt_decoding_key: Arc<DecodingKey>,
     pub is_production: bool,
-    pub auth_limiter: AuthRateLimiter,
+    pub config: AppConfig,
+    pub auth_limiter: SlidingWindowLimiter,
+    pub api_limiter: SlidingWindowLimiter,
+    pub api_semaphore: Arc<Semaphore>,
+    pub pdf_semaphore: Arc<Semaphore>,
+    pub db_breaker: CircuitBreaker,
+    pub shutdown: ShutdownState,
+    pub metrics: Metrics,
+    pub cache: TtlCache,
+    pub jobs: JobQueue,
 }
 
 pub fn error_response(status: StatusCode, message: impl Into<String>) -> ApiError {

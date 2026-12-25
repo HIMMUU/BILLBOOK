@@ -1242,9 +1242,22 @@ pub async fn get_document_pdf(
         notes: detail.notes,
     };
 
+    let _pdf_permit = state.pdf_semaphore.clone().try_acquire_owned().map_err(|_| {
+        state.metrics.record_load_shed();
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "PDF renderer is busy. Please retry in a second."
+            })),
+        )
+    })?;
+    let render_started = std::time::Instant::now();
     let bytes = tokio::task::spawn_blocking(move || render_document_pdf(&pdf_doc))
         .await
         .map_err(|_| internal_error("Failed to generate PDF document"))?;
+    state
+        .metrics
+        .record_pdf_render(render_started.elapsed().as_millis() as u64);
     let safe_name: String = doc_number
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })

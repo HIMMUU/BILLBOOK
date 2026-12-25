@@ -1,46 +1,66 @@
 mod auth;
 mod businesses;
+mod cache;
+mod config;
 mod documents;
 mod error;
 mod expenses;
 mod helpers;
 mod items;
+mod jobs;
+mod middleware;
 mod parties;
 mod payments;
 mod pdf;
 mod purchases;
 mod quotations;
 mod reports;
+mod resilience;
 mod sales;
 mod sales_returns;
+mod telemetry;
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderName, HeaderValue, Method, StatusCode, header},
-    middleware::{self, Next},
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware as axum_mw,
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
+use tokio::sync::Semaphore;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     trace::TraceLayer,
 };
 use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
-use uuid::Uuid;
 
-use crate::error::{ApiError, AppState, AuthRateLimiter, database_error};
+use crate::{
+    cache::TtlCache,
+    config::AppConfig,
+    error::{ApiError, AppState, database_error, unauthorized},
+    jobs::{JobQueue, spawn_scheduler},
+    resilience::{CircuitBreaker, ShutdownState, SlidingWindowLimiter, is_transient_db_error},
+    telemetry::{Metrics, PoolSnapshot, SystemStatus},
+};
 
 #[derive(Clone, Serialize, ToSchema)]
 struct HealthResponse {
     status: &'static str,
     service: &'static str,
+    instance_id: String,
 }
 
 #[derive(OpenApi)]
@@ -151,11 +171,173 @@ struct ApiDoc;
         (status = 200, description = "Service is healthy", body = HealthResponse)
     )
 )]
-async fn health() -> Json<HealthResponse> {
+async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         service: "billbook-api",
+        instance_id: state.config.instance_id.clone(),
     })
+}
+
+fn check_ops_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(expected) = state.config.metrics_token.as_deref() else {
+        if state.config.is_production {
+            return Err(crate::error::forbidden(
+                "Set METRICS_TOKEN to access ops endpoints in production",
+            ));
+        }
+        return Ok(());
+    };
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let matches = supplied.is_some_and(|tok| {
+        tok.len() == expected.len()
+            && tok
+                .bytes()
+                .zip(expected.bytes())
+                .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
+    });
+    if matches {
+        Ok(())
+    } else {
+        Err(unauthorized("Valid metrics Bearer token required"))
+    }
+}
+
+fn build_system_status(state: &AppState) -> SystemStatus {
+    let (status_2xx, status_4xx, status_5xx) = state.metrics.status_counts();
+    let db_pool = match state.db.as_ref() {
+        Some(pool) => PoolSnapshot {
+            connected: !state.db_breaker.is_open(),
+            total_connections: pool.size(),
+            idle_connections: pool.num_idle(),
+        },
+        None => PoolSnapshot {
+            connected: false,
+            total_connections: 0,
+            idle_connections: 0,
+        },
+    };
+    let draining = state.shutdown.is_draining();
+    let breaker = state.db_breaker.snapshot();
+    let overall = if draining {
+        "draining"
+    } else if state.db.is_none() || state.db_breaker.is_open() {
+        "degraded"
+    } else {
+        "ok"
+    };
+
+    SystemStatus {
+        instance_id: state.config.instance_id.clone(),
+        status: overall,
+        draining,
+        uptime_secs: state.metrics.uptime_secs(),
+        in_flight_requests: state.shutdown.in_flight_count(),
+        max_concurrent_requests: state.config.max_concurrent_requests,
+        available_request_permits: state.api_semaphore.available_permits(),
+        max_concurrent_pdfs: state.config.max_concurrent_pdfs,
+        available_pdf_permits: state.pdf_semaphore.available_permits(),
+        total_requests: state.metrics.total_requests(),
+        status_2xx,
+        status_4xx,
+        status_5xx,
+        rate_limited_429: state.metrics.rate_limited_count(),
+        load_shed_503: state.metrics.load_shed_count(),
+        circuit_open_503: state.metrics.circuit_open_count(),
+        pdf_renders: state.metrics.pdf_render_count(),
+        db_pool,
+        db_circuit_breaker: breaker,
+        cache: state.cache.snapshot(),
+        jobs: state.jobs.snapshot(),
+    }
+}
+
+/// Load balancer readiness probe: returns 503 immediately while draining or when DB/breaker is down.
+async fn readiness(State(state): State<Arc<AppState>>) -> Response {
+    if state.shutdown.is_draining() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "draining",
+                "instance_id": state.config.instance_id,
+            })),
+        )
+            .into_response();
+    }
+    if state.db_breaker.is_open() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "circuit_open",
+                "instance_id": state.config.instance_id,
+            })),
+        )
+            .into_response();
+    }
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "no_database",
+                "instance_id": state.config.instance_id,
+            })),
+        )
+            .into_response();
+    };
+    match sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(db).await {
+        Ok(_) => {
+            state.db_breaker.record_success();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "ready",
+                    "instance_id": state.config.instance_id,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            if is_transient_db_error(&err) {
+                state.db_breaker.record_failure();
+            }
+            tracing::warn!(error = %err, "readiness probe failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "database_error",
+                    "instance_id": state.config.instance_id,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn prometheus_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    check_ops_auth(&state, &headers)?;
+    let status = build_system_status(&state);
+    let body = state.metrics.render_prometheus(&status);
+    let mut res = body.into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    Ok(res)
+}
+
+async fn system_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<SystemStatus>, ApiError> {
+    check_ops_auth(&state, &headers)?;
+    Ok(Json(build_system_status(&state)))
 }
 
 async fn database_health(
@@ -180,72 +362,41 @@ async fn database_health(
             )
         }
     })?;
-    sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(db)
-        .await
-        .map_err(database_error)?;
-    Ok(Json(serde_json::json!({
-        "status": "ok",
-        "database": "connected"
-    })))
+    if !state.db_breaker.allow_request() {
+        state.metrics.record_circuit_open();
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Database circuit breaker is open. Please retry shortly."
+            })),
+        ));
+    }
+    match sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(db).await {
+        Ok(_) => {
+            state.db_breaker.record_success();
+            Ok(Json(serde_json::json!({
+                "status": "ok",
+                "database": "connected",
+                "instance_id": state.config.instance_id
+            })))
+        }
+        Err(error) => {
+            if is_transient_db_error(&error) {
+                state.db_breaker.record_failure();
+            }
+            Err(database_error(error))
+        }
+    }
 }
 
 async fn api_not_found() -> ApiError {
     crate::error::not_found("API endpoint not found")
 }
 
-async fn request_id_middleware(mut request: Request, next: Next) -> Response {
-    let header_name = HeaderName::from_static("x-request-id");
-    let request_id = request
-        .headers()
-        .get(&header_name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && value.len() <= 128 && value.is_ascii())
-        .map(str::to_owned)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    if let Ok(value) = HeaderValue::from_str(&request_id) {
-        request.headers_mut().insert(header_name.clone(), value);
-    }
-    let mut response = next.run(request).await;
-    if let Ok(value) = HeaderValue::from_str(&request_id) {
-        response.headers_mut().insert(header_name, value);
-    }
-    response
-}
-
-async fn security_headers_middleware(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    let headers = response.headers_mut();
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("strict-origin-when-cross-origin"),
-    );
-    headers.insert(
-        HeaderName::from_static("permissions-policy"),
-        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
-    );
-    response
-}
-
-async fn timeout_middleware(request: Request, next: Next) -> Response {
-    match tokio::time::timeout(Duration::from_secs(30), next.run(request)).await {
-        Ok(response) => response,
-        Err(_) => (
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(serde_json::json!({ "error": "Request timed out. Please try again." })),
-        )
-            .into_response(),
-    }
-}
-
-async fn connect_database_with_retry(database_url: &str) -> (Option<sqlx::PgPool>, Option<String>) {
+async fn connect_database_with_retry(
+    database_url: &str,
+    config: &AppConfig,
+) -> (Option<sqlx::PgPool>, Option<String>) {
     let normalized = normalize_postgres_url(database_url);
     let backoffs = [1_u64, 2, 4, 6, 8];
     let mut last_error = String::new();
@@ -253,16 +404,20 @@ async fn connect_database_with_retry(database_url: &str) -> (Option<sqlx::PgPool
     for (idx, delay_secs) in backoffs.iter().enumerate() {
         let attempt = idx + 1;
         match PgPoolOptions::new()
-            .min_connections(0)
-            .max_connections(10)
-            .acquire_timeout(Duration::from_secs(10))
-            .idle_timeout(Duration::from_secs(300))
+            .min_connections(config.db_min_connections)
+            .max_connections(config.db_max_connections)
+            .acquire_timeout(config.db_acquire_timeout)
+            .idle_timeout(config.db_idle_timeout)
             .connect(&normalized)
             .await
         {
             Ok(pool) => match sqlx::migrate!("./migrations").run(&pool).await {
                 Ok(()) => {
-                    tracing::info!(attempt, "database connected and migrations verified");
+                    tracing::info!(
+                        attempt,
+                        max_connections = config.db_max_connections,
+                        "database connected and migrations verified"
+                    );
                     return (Some(pool), None);
                 }
                 Err(error) => {
@@ -284,50 +439,23 @@ async fn connect_database_with_retry(database_url: &str) -> (Option<sqlx::PgPool
     (None, Some(last_error))
 }
 
-fn spawn_maintenance_task(pool: sqlx::PgPool) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
-        // Skip immediate startup tick so cold boot stays lightweight.
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            match sqlx::query(
-                r#"DELETE FROM refresh_sessions
-                   WHERE (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '30 days')
-                      OR expires_at < NOW() - INTERVAL '30 days'"#,
-            )
-            .execute(&pool)
-            .await
-            {
-                Ok(result) => {
-                    tracing::info!(
-                        deleted = result.rows_affected(),
-                        "pruned stale refresh sessions"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(error = %error, "failed to prune refresh sessions");
-                }
-            }
-            match sqlx::query(
-                r#"DELETE FROM idempotency_records
-                   WHERE created_at < NOW() - INTERVAL '14 days'"#,
-            )
-            .execute(&pool)
-            .await
-            {
-                Ok(result) => {
-                    tracing::info!(
-                        deleted = result.rows_affected(),
-                        "pruned stale idempotency records"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(error = %error, "failed to prune idempotency records");
-                }
-            }
-        }
-    });
+fn run_container_healthcheck() -> i32 {
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_owned());
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(mut stream) = TcpStream::connect(&addr) else {
+        return 1;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return 1;
+    }
+    let mut buf = [0_u8; 64];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 && std::str::from_utf8(&buf[..n]).is_ok_and(|s| s.starts_with("HTTP/1.1 200")) => 0,
+        _ => 1,
+    }
 }
 
 fn normalize_postgres_url(database_url: &str) -> String {
@@ -348,6 +476,10 @@ fn normalize_postgres_url(database_url: &str) -> String {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|arg| arg == "--healthcheck") {
+        std::process::exit(run_container_healthcheck());
+    }
+
     for path in [".env.local", ".env"] {
         if Path::new(path).is_file() {
             dotenvy::from_filename(path)
@@ -359,8 +491,8 @@ async fn main() {
     if jwt_secret.len() < 32 {
         panic!("JWT_SECRET must be at least 32 bytes");
     }
-    let is_production = std::env::var("BILLBOOK_ENV")
-        .is_ok_and(|environment| environment.eq_ignore_ascii_case("production"));
+    let config = AppConfig::from_env();
+    let is_production = config.is_production;
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "api=info,billbook_api=debug,tower_http=info".into());
@@ -374,25 +506,50 @@ async fn main() {
     }
 
     let (db, db_error) = if let Ok(database_url) = std::env::var("DATABASE_URL") {
-        connect_database_with_retry(&database_url).await
+        connect_database_with_retry(&database_url, &config).await
     } else {
         tracing::warn!("DATABASE_URL is not set; database routes disabled");
         (None, Some("DATABASE_URL is not set".to_owned()))
     };
 
-    if let Some(pool) = db.as_ref() {
-        spawn_maintenance_task(pool.clone());
-    }
+    let has_db = db.is_some();
+    let cache = TtlCache::new(config.summary_cache_ttl, config.summary_cache_max_entries);
+    let jobs = JobQueue::start(
+        config.job_workers,
+        config.job_queue_capacity,
+        db.clone(),
+        cache.clone(),
+    );
+    spawn_scheduler(jobs.clone(), has_db);
 
     let jwt_encoding_key = Arc::new(EncodingKey::from_secret(jwt_secret.as_bytes()));
     let jwt_decoding_key = Arc::new(DecodingKey::from_secret(jwt_secret.as_bytes()));
+    let shutdown = ShutdownState::new();
     let state = Arc::new(AppState {
         db,
         db_error,
         jwt_encoding_key,
         jwt_decoding_key,
         is_production,
-        auth_limiter: AuthRateLimiter::new(20, Duration::from_secs(60)),
+        auth_limiter: SlidingWindowLimiter::new(
+            config.auth_rate_limit_per_min,
+            Duration::from_secs(60),
+        ),
+        api_limiter: SlidingWindowLimiter::new(
+            config.api_rate_limit_per_min,
+            Duration::from_secs(60),
+        ),
+        api_semaphore: Arc::new(Semaphore::new(config.max_concurrent_requests)),
+        pdf_semaphore: Arc::new(Semaphore::new(config.max_concurrent_pdfs)),
+        db_breaker: CircuitBreaker::new(
+            config.db_cb_failure_threshold,
+            config.db_cb_reset_timeout,
+        ),
+        shutdown: shutdown.clone(),
+        metrics: Metrics::new(),
+        cache,
+        jobs: jobs.clone(),
+        config: config.clone(),
     });
 
     let mut allowed_origins = Vec::new();
@@ -433,13 +590,20 @@ async fn main() {
         ])
         .expose_headers([
             header::CONTENT_DISPOSITION,
+            header::RETRY_AFTER,
             HeaderName::from_static("x-request-id"),
+            HeaderName::from_static("x-instance-id"),
+            HeaderName::from_static("x-ratelimit-limit"),
+            HeaderName::from_static("x-ratelimit-remaining"),
         ]);
 
     let app = Router::new()
         .route("/healthz", get(health))
+        .route("/readyz", get(readiness))
+        .route("/metrics", get(prometheus_metrics))
         .route("/api/v1/health", get(health))
         .route("/api/v1/health/database", get(database_health))
+        .route("/api/v1/system/status", get(system_status))
         .route("/api/v1/auth/signup", post(auth::signup))
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/refresh", post(auth::refresh))
@@ -523,31 +687,92 @@ async fn main() {
         .route("/api/v1/reports/gst-register.csv", get(reports::gst_register_csv))
         .merge(SwaggerUi::new("/docs").url("/openapi.json", ApiDoc::openapi()))
         .fallback(api_not_found)
-        .with_state(state)
+        .with_state(state.clone())
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-        .layer(middleware::from_fn(timeout_middleware))
-        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::cache_invalidation_middleware,
+        ))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::timeout_middleware,
+        ))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::rate_limit_middleware,
+        ))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::observability_and_shedding_middleware,
+        ))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::security_headers_middleware,
+        ))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
-        .layer(middleware::from_fn(request_id_middleware));
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::instance_header_middleware,
+        ))
+        .layer(axum_mw::from_fn(middleware::request_id_middleware));
 
-    let address = std::env::var("API_ADDRESS").unwrap_or_else(|_| {
-        let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_owned());
-        format!("0.0.0.0:{port}")
-    });
-    let listener = tokio::net::TcpListener::bind(&address)
+    let listener = tokio::net::TcpListener::bind(&config.bind_address)
         .await
         .expect("failed to bind API address");
 
-    tracing::info!(address = %address, "BillBook API listening");
+    tracing::info!(
+        instance_id = %config.instance_id,
+        address = %config.bind_address,
+        max_concurrent_requests = config.max_concurrent_requests,
+        max_concurrent_pdfs = config.max_concurrent_pdfs,
+        api_rate_limit_per_min = config.api_rate_limit_per_min,
+        job_workers = config.job_workers,
+        summary_cache_ttl_secs = config.summary_cache_ttl.as_secs(),
+        "BillBook API listening"
+    );
+
+    let drain_shutdown = shutdown.clone();
+    let drain_delay = config.shutdown_drain_delay;
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            tracing::info!("shutdown signal received; flipping readiness probe to draining");
+            drain_shutdown.begin_drain();
+            if !drain_delay.is_zero() {
+                tokio::time::sleep(drain_delay).await;
+            }
+        })
         .await
         .expect("API server stopped unexpectedly");
+
+    tracing::info!(
+        in_flight = shutdown.in_flight_count(),
+        "waiting for in-flight requests to drain"
+    );
+    shutdown.wait_for_in_flight(config.shutdown_timeout).await;
+    jobs.shutdown(config.shutdown_timeout).await;
+    if let Some(pool) = state.db.as_ref() {
+        pool.close().await;
+    }
+    tracing::info!(instance_id = %config.instance_id, "BillBook API shut down cleanly");
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
@@ -998,5 +1223,167 @@ mod tests {
         assert!(q2.is_inline());
         assert!(!q3.is_inline());
         assert!(!q4.is_inline());
+    }
+
+    #[test]
+    fn circuit_breaker_transitions_closed_open_half_open_and_recovers() {
+        let cb = crate::resilience::CircuitBreaker::new(2, std::time::Duration::from_millis(25));
+        assert!(cb.allow_request());
+        cb.record_failure();
+        assert_eq!(cb.snapshot().state, crate::resilience::BreakerMode::Closed);
+        cb.record_failure();
+        assert_eq!(cb.snapshot().state, crate::resilience::BreakerMode::Open);
+        assert_eq!(cb.snapshot().total_trips, 1);
+        assert!(!cb.allow_request());
+
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert!(cb.allow_request());
+        assert_eq!(cb.snapshot().state, crate::resilience::BreakerMode::HalfOpen);
+        // Only a single probe is allowed while HalfOpen.
+        assert!(!cb.allow_request());
+
+        // Failed probe re-opens the breaker.
+        cb.record_failure();
+        assert_eq!(cb.snapshot().state, crate::resilience::BreakerMode::Open);
+
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert!(cb.allow_request());
+        cb.record_success();
+        assert_eq!(cb.snapshot().state, crate::resilience::BreakerMode::Closed);
+        assert_eq!(cb.snapshot().consecutive_failures, 0);
+    }
+
+    #[test]
+    fn ttl_cache_tracks_hits_misses_expiry_and_business_invalidation() {
+        let cache = crate::cache::TtlCache::new(std::time::Duration::from_millis(80), 2);
+        let biz_a = uuid::Uuid::new_v4();
+        let biz_b = uuid::Uuid::new_v4();
+        let biz_c = uuid::Uuid::new_v4();
+
+        assert_eq!(cache.get_json::<serde_json::Value>(biz_a, "summary"), None);
+        cache.set_json(biz_a, "summary", &serde_json::json!({ "ok": 1 }));
+        assert_eq!(
+            cache.get_json::<serde_json::Value>(biz_a, "summary"),
+            Some(serde_json::json!({ "ok": 1 }))
+        );
+
+        // Max entries=2 should evict one entry when inserting the 3rd key.
+        cache.set_json(biz_b, "summary", &serde_json::json!({ "ok": 2 }));
+        cache.set_json(biz_c, "summary", &serde_json::json!({ "ok": 3 }));
+        assert!(cache.snapshot().entries <= 2);
+
+        cache.invalidate_business(biz_c);
+        assert_eq!(cache.get_json::<serde_json::Value>(biz_c, "summary"), None);
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let evicted = cache.evict_expired();
+        assert!(evicted >= 1);
+        assert_eq!(cache.snapshot().entries, 0);
+        assert!(cache.snapshot().hits >= 1);
+        assert!(cache.snapshot().misses >= 2);
+    }
+
+    #[test]
+    fn prometheus_metrics_exports_expected_series() {
+        let metrics = crate::telemetry::Metrics::new();
+        metrics.record_request(200, 12);
+        metrics.record_request(404, 55);
+        metrics.record_request(503, 180);
+        metrics.record_rate_limited();
+        metrics.record_load_shed();
+        metrics.record_circuit_open();
+        metrics.record_pdf_render(95);
+
+        let cfg = crate::config::AppConfig::test_defaults();
+        let status = crate::telemetry::SystemStatus {
+            instance_id: cfg.instance_id,
+            status: "ok",
+            draining: false,
+            uptime_secs: 42,
+            in_flight_requests: 1,
+            max_concurrent_requests: cfg.max_concurrent_requests,
+            available_request_permits: 63,
+            max_concurrent_pdfs: cfg.max_concurrent_pdfs,
+            available_pdf_permits: 4,
+            total_requests: metrics.total_requests(),
+            status_2xx: 1,
+            status_4xx: 1,
+            status_5xx: 1,
+            rate_limited_429: metrics.rate_limited_count(),
+            load_shed_503: metrics.load_shed_count(),
+            circuit_open_503: metrics.circuit_open_count(),
+            pdf_renders: metrics.pdf_render_count(),
+            db_pool: crate::telemetry::PoolSnapshot {
+                connected: true,
+                total_connections: 2,
+                idle_connections: 1,
+            },
+            db_circuit_breaker: crate::resilience::CircuitBreakerSnapshot {
+                state: crate::resilience::BreakerMode::Closed,
+                consecutive_failures: 0,
+                failure_threshold: 3,
+                total_trips: 0,
+            },
+            cache: crate::cache::CacheSnapshot {
+                enabled: true,
+                ttl_secs: 5,
+                entries: 1,
+                max_entries: 100,
+                hits: 4,
+                misses: 2,
+                evictions: 0,
+                invalidations: 0,
+            },
+            jobs: crate::jobs::JobStatsSnapshot {
+                workers: 2,
+                queue_capacity: 64,
+                queue_depth: 0,
+                enqueued: 3,
+                completed: 3,
+                retried: 0,
+                failed: 0,
+                dead_lettered: 0,
+            },
+        };
+        let text = metrics.render_prometheus(&status);
+        assert!(text.contains("billbook_http_requests_total{instance=\"test-node\",class=\"2xx_3xx\"} 1"));
+        assert!(text.contains("billbook_http_rate_limited_total{instance=\"test-node\"} 1"));
+        assert!(text.contains("billbook_http_load_shed_total{instance=\"test-node\"} 1"));
+        assert!(text.contains("billbook_db_circuit_open_rejections_total{instance=\"test-node\"} 1"));
+        assert!(text.contains("billbook_pdf_renders_total{instance=\"test-node\"} 1"));
+        assert!(text.contains("billbook_http_request_duration_ms_bucket{instance=\"test-node\",le=\"50\"} 1"));
+        assert!(text.contains("billbook_http_request_duration_ms_bucket{instance=\"test-node\",le=\"+Inf\"} 3"));
+    }
+
+    #[tokio::test]
+    async fn job_queue_executes_and_drains_cleanly() {
+        let cache = crate::cache::TtlCache::new(std::time::Duration::from_secs(1), 16);
+        let queue = crate::jobs::JobQueue::start(2, 16, None, cache);
+        queue.enqueue(crate::jobs::BackgroundJob::EvictExpiredCache).unwrap();
+        queue.enqueue(crate::jobs::BackgroundJob::PruneRefreshSessions).unwrap();
+        queue.shutdown(std::time::Duration::from_secs(2)).await;
+        let stats = queue.snapshot();
+        assert_eq!(stats.enqueued, 2);
+        assert_eq!(stats.completed, 2);
+        assert_eq!(stats.queue_depth, 0);
+        assert_eq!(stats.dead_lettered, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_state_tracks_in_flight_and_drains() {
+        let shutdown = crate::resilience::ShutdownState::new();
+        assert!(!shutdown.is_draining());
+        let guard = shutdown.track_request();
+        assert_eq!(shutdown.in_flight_count(), 1);
+        shutdown.begin_drain();
+        assert!(shutdown.is_draining());
+        let waiter = shutdown.clone();
+        let task = tokio::spawn(async move {
+            waiter.wait_for_in_flight(std::time::Duration::from_secs(2)).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(guard);
+        task.await.unwrap();
+        assert_eq!(shutdown.in_flight_count(), 0);
     }
 }

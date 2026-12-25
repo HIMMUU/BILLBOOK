@@ -26,4 +26,7 @@ USER billbook
 ENV PORT=3000
 EXPOSE 3000
 
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["/usr/local/bin/api", "--healthcheck"]
+
 CMD ["/usr/local/bin/api"]

@@ -1,0 +1,36 @@
+# Zero-config TLS + active health-checked load balancer for BillBook API.
+# Replace api.example.com with your domain (or :80 for local HTTP).
+{$BILLBOOK_DOMAIN::80} {
+	encode gzip zstd
+
+	# Prevent public scraping of Prometheus metrics
+	@metrics path /metrics
+	respond @metrics "Forbidden" 403 {
+		not remote_ip 127.0.0.1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+	}
+
+	reverse_proxy api-1:3000 api-2:3000 api-3:3000 {
+		lb_policy least_conn
+		lb_try_duration 5s
+		lb_try_interval 250ms
+
+		health_uri /readyz
+		health_interval 10s
+		health_timeout 3s
+		health_status 200
+
+		fail_duration 15s
+		max_fails 3
+		unhealthy_latency 2s
+
+		header_up X-Real-IP {remote_host}
+		header_up X-Request-ID {http.request.uuid}
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
