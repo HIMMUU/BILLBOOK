@@ -40,6 +40,9 @@ const loadQuotations = () => import('./pages/QuotationsPage')
 const loadReports = () => import('./pages/ReportsPage')
 const loadSales = () => import('./pages/SalesPage')
 const loadTransactions = () => import('./pages/TransactionsPage')
+const loadPdfViewer = () => import('./pages/PdfViewerPage')
+
+const PdfViewerPage = lazy(() => loadPdfViewer().then((m) => ({ default: m.PdfViewerPage })))
 
 const DashboardPage = lazy(() => loadDashboard().then((m) => ({ default: m.DashboardPage })))
 const DocumentReturnsPage = lazy(() =>
@@ -116,7 +119,21 @@ const NAV_GROUPS: { label: string; items: NavEntry[] }[] = [
 
 const ALL_NAV_ITEMS = NAV_GROUPS.flatMap((g) => g.items.map((item) => ({ ...item, group: g.label })))
 
+const PREVIEW_PATH_RE = /^\/documents\/([0-9a-fA-F-]+)\/preview\/?$/
+
 function App() {
+  const previewMatch = window.location.pathname.match(PREVIEW_PATH_RE)
+  if (previewMatch) {
+    return (
+      <Suspense fallback={<PageSkeleton />}>
+        <PdfViewerPage documentId={previewMatch[1]} />
+      </Suspense>
+    )
+  }
+  return <BillBookWorkspace />
+}
+
+function BillBookWorkspace() {
   const queryClient = useQueryClient()
   const toast = useToast()
   const [tab, setTab] = useState<AppTab>('dashboard')

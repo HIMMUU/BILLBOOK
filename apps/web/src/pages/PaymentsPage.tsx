@@ -6,6 +6,7 @@ import { IconAlert, IconWallet } from '../components/Icons'
 import { SetupRequired } from '../components/SetupRequired'
 import { TableSkeleton } from '../components/Skeleton'
 import { useToast } from '../lib/useToast'
+import { notifyDocumentUpdated } from '../lib/pdfSync'
 import { LOCAL_TODAY, PAYMENT_MODES, api, formatMoney, outstandingMinor } from '../lib/api'
 import type { Party, PaymentResponse, PaymentSummary, Transaction } from '../types'
 
@@ -102,6 +103,7 @@ export function PaymentsPage({ enabled }: { enabled: boolean }) {
       })
     },
     onSuccess: (res) => {
+      if (selectedDocument) notifyDocumentUpdated(selectedDocument.id)
       setCustomerId('')
       setInvoiceId('')
       setPurchaseId('')

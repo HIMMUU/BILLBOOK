@@ -1123,16 +1123,25 @@ pub async fn get_document_detail(
     Ok(Json(detail))
 }
 
+#[derive(Deserialize)]
+pub struct PdfQuery {
+    pub inline: Option<bool>,
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/documents/{document_id}/pdf",
-    params(("document_id" = Uuid, Path, description = "Invoice or quotation ID")),
+    params(
+        ("document_id" = Uuid, Path, description = "Invoice or quotation ID"),
+        ("inline" = Option<bool>, Query, description = "When true, return inline Content-Disposition for browser viewing")
+    ),
     responses((status = 200, description = "Generated A4 PDF document"))
 )]
 pub async fn get_document_pdf(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(document_id): AxumPath<Uuid>,
+    Query(query): Query<PdfQuery>,
 ) -> Result<Response, ApiError> {
     let db = state.db.as_ref().ok_or_else(service_unavailable)?;
     let member = verified_business_member(db, &state, &headers).await?;
@@ -1232,8 +1241,17 @@ pub async fn get_document_pdf(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/pdf"),
     );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    let disp_type = if query.inline.unwrap_or(false) {
+        "inline"
+    } else {
+        "attachment"
+    };
     if let Ok(disposition) =
-        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+        HeaderValue::from_str(&format!("{disp_type}; filename=\"{filename}\""))
     {
         response
             .headers_mut()

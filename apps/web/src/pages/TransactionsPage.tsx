@@ -6,6 +6,7 @@ import {
   IconAlert,
   IconDownload,
   IconEdit,
+  IconFileText,
   IconList,
   IconSearch,
   IconWallet,
@@ -15,6 +16,7 @@ import { Pagination } from '../components/Pagination'
 import { SetupRequired } from '../components/SetupRequired'
 import { TableSkeleton } from '../components/Skeleton'
 import { useToast } from '../lib/useToast'
+import { notifyDocumentUpdated, openPdfPreviewTab } from '../lib/pdfSync'
 import {
   LOCAL_TODAY,
   PAYMENT_MODES,
@@ -120,9 +122,11 @@ export function TransactionsPage({
     },
     onSuccess: (res) => {
       const docNum = payingTx?.document_number ?? 'document'
+      const paidDocId = payingTx?.id
       setPayingTx(null)
       setPayAmount('')
       setPayRef('')
+      if (paidDocId) notifyDocumentUpdated(paidDocId)
       queryClient.invalidateQueries({ queryKey: ['transactions'] })
       queryClient.invalidateQueries({ queryKey: ['payments'] })
       queryClient.invalidateQueries({ queryKey: ['sales-summary'] })
@@ -419,6 +423,13 @@ export function TransactionsPage({
                         </td>
                         <td style={{ textAlign: 'right' }}>
                           <div className="table-actions">
+                            <button
+                              className="text-button"
+                              type="button"
+                              onClick={() => openPdfPreviewTab(transaction.id)}
+                            >
+                              <IconFileText size={14} /> View
+                            </button>
                             <button
                               className="text-button"
                               type="button"

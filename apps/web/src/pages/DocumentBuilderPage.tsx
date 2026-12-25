@@ -15,6 +15,7 @@ import {
 import { SetupRequired } from '../components/SetupRequired'
 import { PageSkeleton, TableSkeleton } from '../components/Skeleton'
 import { useToast } from '../lib/useToast'
+import { notifyDocumentUpdated, openPdfPreviewTab } from '../lib/pdfSync'
 import {
   GST_RATE_OPTIONS,
   INDIAN_STATES,
@@ -354,6 +355,7 @@ function DocumentBuilderForm({
         : isQuotation
           ? `Quotation ${doc.document_number} created.`
           : `Invoice ${doc.document_number} finalized.`
+      notifyDocumentUpdated(doc.id)
       onBannerDoc({ doc, message: msg, isQuote: isQuotation && doc.status !== 'finalized' })
       toast.success(msg)
       invalidateAll(doc.id)
@@ -377,6 +379,7 @@ function DocumentBuilderForm({
       }),
     onSuccess: (invoice) => {
       const msg = `Converted quotation to Invoice ${invoice.document_number}.`
+      notifyDocumentUpdated(invoice.id)
       onBannerDoc({ doc: invoice, message: msg, isQuote: false })
       toast.success(msg)
       invalidateAll(invoice.id)
@@ -437,6 +440,15 @@ function DocumentBuilderForm({
           <span className={`gst-mode-badge ${isInterState ? '' : 'intra'}`}>
             {isInterState ? 'Inter-state · IGST' : 'Intra-state · CGST + SGST'}
           </span>
+          {initialDoc && (
+            <button
+              className="secondary-btn"
+              type="button"
+              onClick={() => openPdfPreviewTab(initialDoc.id)}
+            >
+              <IconFileText size={15} /> Open live PDF
+            </button>
+          )}
           {initialDoc && onCancelEdit && (
             <button className="secondary-btn" type="button" onClick={onCancelEdit}>
               <IconX size={15} /> Cancel edit
@@ -483,6 +495,14 @@ function DocumentBuilderForm({
           <div className="inline-actions">
             <button
               className="primary"
+              type="button"
+              onClick={() => openPdfPreviewTab(bannerDoc.doc.id)}
+            >
+              <IconFileText size={15} />
+              Open PDF in new tab
+            </button>
+            <button
+              className="secondary-btn"
               type="button"
               disabled={downloadingId === bannerDoc.doc.id}
               onClick={() =>
@@ -1036,6 +1056,13 @@ function DocumentBuilderForm({
                                   <IconEdit size={14} /> Edit
                                 </button>
                               )}
+                              <button
+                                className="text-button"
+                                type="button"
+                                onClick={() => openPdfPreviewTab(q.id)}
+                              >
+                                <IconFileText size={14} /> View
+                              </button>
                               <button
                                 className="text-button"
                                 type="button"

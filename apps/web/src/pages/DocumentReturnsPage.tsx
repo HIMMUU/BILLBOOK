@@ -5,6 +5,7 @@ import { IconAlert, IconCheck, IconRotateCcw } from '../components/Icons'
 import { SetupRequired } from '../components/SetupRequired'
 import { TableSkeleton } from '../components/Skeleton'
 import { useToast } from '../lib/useToast'
+import { notifyDocumentUpdated } from '../lib/pdfSync'
 import { LOCAL_TODAY, api, formatMoney, formatQuantity } from '../lib/api'
 import type { Invoice, ReturnableLine, Transaction } from '../types'
 
@@ -81,6 +82,7 @@ export function DocumentReturnsPage({
         }),
       }),
     onSuccess: (result) => {
+      notifyDocumentUpdated(documentId)
       setCreatedReturn(result)
       setQuantities({})
       setIdempotencyKey('')
