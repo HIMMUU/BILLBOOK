@@ -1,0 +1,30 @@
+name: API Health Monitor
+
+on:
+  schedule:
+    # Checks the lightweight /api/v1/health endpoint every 12 minutes.
+    # Note: GitHub Actions cron timing is best-effort and does not hit PostgreSQL.
+    - cron: "*/12 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: api-health-monitor
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    name: Check API health
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping /api/v1/health
+        env:
+          HEALTH_URL: https://billbook-gr1u.onrender.com/api/v1/health
+        run: |
+          echo "Checking $HEALTH_URL at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          curl --silent --show-error --fail-with-body \
+            --retry 2 --retry-delay 10 --max-time 60 \
+            "$HEALTH_URL"
+          echo ""
