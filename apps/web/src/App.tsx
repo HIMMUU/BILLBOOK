@@ -1,21 +1,42 @@
-import { useEffect, useState } from 'react'
+import { Suspense, lazy, useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import './App.css'
 import { AuthScreen } from './components/AuthScreen'
 import { api } from './lib/api'
-import { DashboardPage } from './pages/DashboardPage'
-import { DocumentReturnsPage } from './pages/DocumentReturnsPage'
-import { ExpensesPage } from './pages/ExpensesPage'
-import { InventoryPage } from './pages/InventoryPage'
-import { ItemsPage } from './pages/ItemsPage'
-import { PartiesPage } from './pages/PartiesPage'
-import { PaymentsPage } from './pages/PaymentsPage'
-import { PurchasesPage } from './pages/PurchasesPage'
-import { QuotationsPage } from './pages/QuotationsPage'
-import { ReportsPage } from './pages/ReportsPage'
-import { SalesPage } from './pages/SalesPage'
-import { TransactionsPage } from './pages/TransactionsPage'
 import type { AppTab, BusinessMembership } from './types'
+
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })),
+)
+const DocumentReturnsPage = lazy(() =>
+  import('./pages/DocumentReturnsPage').then((m) => ({ default: m.DocumentReturnsPage })),
+)
+const ExpensesPage = lazy(() =>
+  import('./pages/ExpensesPage').then((m) => ({ default: m.ExpensesPage })),
+)
+const InventoryPage = lazy(() =>
+  import('./pages/InventoryPage').then((m) => ({ default: m.InventoryPage })),
+)
+const ItemsPage = lazy(() => import('./pages/ItemsPage').then((m) => ({ default: m.ItemsPage })))
+const PartiesPage = lazy(() =>
+  import('./pages/PartiesPage').then((m) => ({ default: m.PartiesPage })),
+)
+const PaymentsPage = lazy(() =>
+  import('./pages/PaymentsPage').then((m) => ({ default: m.PaymentsPage })),
+)
+const PurchasesPage = lazy(() =>
+  import('./pages/PurchasesPage').then((m) => ({ default: m.PurchasesPage })),
+)
+const QuotationsPage = lazy(() =>
+  import('./pages/QuotationsPage').then((m) => ({ default: m.QuotationsPage })),
+)
+const ReportsPage = lazy(() =>
+  import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })),
+)
+const SalesPage = lazy(() => import('./pages/SalesPage').then((m) => ({ default: m.SalesPage })))
+const TransactionsPage = lazy(() =>
+  import('./pages/TransactionsPage').then((m) => ({ default: m.TransactionsPage })),
+)
 
 const NAV_ITEMS: { id: AppTab; label: string }[] = [
   { id: 'dashboard', label: 'Dashboard' },
@@ -194,35 +215,37 @@ function App() {
             </button>
           </div>
         </header>
-        {tab === 'dashboard' && (
-          <DashboardPage
-            enabled={Boolean(resolvedBusinessId)}
-            businesses={businessList}
-            activeBusinessId={resolvedBusinessId}
-            onSelectBusiness={selectBusiness}
-            onBusinessCreated={selectBusiness}
-          />
-        )}
-        {tab === 'parties' && <PartiesPage enabled={Boolean(resolvedBusinessId)} />}
-        {tab === 'items' && <ItemsPage enabled={Boolean(resolvedBusinessId)} />}
-        {tab === 'inventory' && <InventoryPage enabled={Boolean(resolvedBusinessId)} />}
-        {tab === 'quotations' && (
-          <QuotationsPage enabled={Boolean(resolvedBusinessId)} business={activeBusiness} />
-        )}
-        {tab === 'sales' && (
-          <SalesPage enabled={Boolean(resolvedBusinessId)} business={activeBusiness} />
-        )}
-        {tab === 'purchases' && <PurchasesPage enabled={Boolean(resolvedBusinessId)} />}
-        {tab === 'returns' && (
-          <DocumentReturnsPage enabled={Boolean(resolvedBusinessId)} kind="purchase" />
-        )}
-        {tab === 'sales-returns' && (
-          <DocumentReturnsPage enabled={Boolean(resolvedBusinessId)} kind="sales" />
-        )}
-        {tab === 'expenses' && <ExpensesPage enabled={Boolean(resolvedBusinessId)} />}
-        {tab === 'reports' && <ReportsPage enabled={Boolean(resolvedBusinessId)} />}
-        {tab === 'transactions' && <TransactionsPage enabled={Boolean(resolvedBusinessId)} />}
-        {tab === 'payments' && <PaymentsPage enabled={Boolean(resolvedBusinessId)} />}
+        <Suspense fallback={<p className="page muted">Loading...</p>}>
+          {tab === 'dashboard' && (
+            <DashboardPage
+              enabled={Boolean(resolvedBusinessId)}
+              businesses={businessList}
+              activeBusinessId={resolvedBusinessId}
+              onSelectBusiness={selectBusiness}
+              onBusinessCreated={selectBusiness}
+            />
+          )}
+          {tab === 'parties' && <PartiesPage enabled={Boolean(resolvedBusinessId)} />}
+          {tab === 'items' && <ItemsPage enabled={Boolean(resolvedBusinessId)} />}
+          {tab === 'inventory' && <InventoryPage enabled={Boolean(resolvedBusinessId)} />}
+          {tab === 'quotations' && (
+            <QuotationsPage enabled={Boolean(resolvedBusinessId)} business={activeBusiness} />
+          )}
+          {tab === 'sales' && (
+            <SalesPage enabled={Boolean(resolvedBusinessId)} business={activeBusiness} />
+          )}
+          {tab === 'purchases' && <PurchasesPage enabled={Boolean(resolvedBusinessId)} />}
+          {tab === 'returns' && (
+            <DocumentReturnsPage enabled={Boolean(resolvedBusinessId)} kind="purchase" />
+          )}
+          {tab === 'sales-returns' && (
+            <DocumentReturnsPage enabled={Boolean(resolvedBusinessId)} kind="sales" />
+          )}
+          {tab === 'expenses' && <ExpensesPage enabled={Boolean(resolvedBusinessId)} />}
+          {tab === 'reports' && <ReportsPage enabled={Boolean(resolvedBusinessId)} />}
+          {tab === 'transactions' && <TransactionsPage enabled={Boolean(resolvedBusinessId)} />}
+          {tab === 'payments' && <PaymentsPage enabled={Boolean(resolvedBusinessId)} />}
+        </Suspense>
       </main>
     </div>
   )

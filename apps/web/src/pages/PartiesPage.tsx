@@ -3,11 +3,13 @@ import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { SetupRequired } from '../components/SetupRequired'
 import { INDIAN_STATES, api, formatMoney } from '../lib/api'
+import { useDebouncedValue } from '../lib/useDebouncedValue'
 import type { Party, PartyLedgerEntry } from '../types'
 
 export function PartiesPage({ enabled }: { enabled: boolean }) {
   const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
+  const debouncedSearch = useDebouncedValue(search, 250)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [contactName, setContactName] = useState('')
@@ -22,9 +24,13 @@ export function PartiesPage({ enabled }: { enabled: boolean }) {
   const [statementParty, setStatementParty] = useState<Party | null>(null)
 
   const parties = useQuery({
-    queryKey: ['parties', search],
+    queryKey: ['parties', debouncedSearch],
     queryFn: () =>
-      api<Party[]>(search.trim() ? `/parties?q=${encodeURIComponent(search.trim())}` : '/parties'),
+      api<Party[]>(
+        debouncedSearch.trim()
+          ? `/parties?q=${encodeURIComponent(debouncedSearch.trim())}`
+          : '/parties',
+      ),
     enabled,
   })
 

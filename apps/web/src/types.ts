@@ -25,7 +25,9 @@ export type Business = {
   terms_and_conditions: string | null
 }
 
-export type BusinessMembership = Business & {
+export type BusinessMembership = Omit<Business, 'logo_data_url' | 'stamp_signature_data_url'> & {
+  has_logo: boolean
+  has_stamp_signature: boolean
   role: string
 }
 

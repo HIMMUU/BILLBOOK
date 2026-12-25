@@ -10,11 +10,13 @@ import {
   formatMoney,
   outstandingMinor,
 } from '../lib/api'
+import { useDebouncedValue } from '../lib/useDebouncedValue'
 import type { Invoice, PaymentResponse, Transaction } from '../types'
 
 export function TransactionsPage({ enabled }: { enabled: boolean }) {
   const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
+  const debouncedSearch = useDebouncedValue(search, 250)
   const [documentType, setDocumentType] = useState('')
   const [paymentStatus, setPaymentStatus] = useState('')
   const [pdfError, setPdfError] = useState('')
@@ -25,7 +27,7 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
   const [payRef, setPayRef] = useState('')
 
   const params = new URLSearchParams()
-  if (search.trim()) params.set('q', search.trim())
+  if (debouncedSearch.trim()) params.set('q', debouncedSearch.trim())
   if (documentType) params.set('document_type', documentType)
   if (paymentStatus) params.set('payment_status', paymentStatus)
   const queryString = params.toString()

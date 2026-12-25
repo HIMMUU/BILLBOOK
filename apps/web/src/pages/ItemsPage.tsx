@@ -3,11 +3,13 @@ import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { SetupRequired } from '../components/SetupRequired'
 import { GST_RATE_OPTIONS, api, formatMoney } from '../lib/api'
+import { useDebouncedValue } from '../lib/useDebouncedValue'
 import type { Item } from '../types'
 
 export function ItemsPage({ enabled }: { enabled: boolean }) {
   const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
+  const debouncedSearch = useDebouncedValue(search, 250)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
@@ -20,9 +22,11 @@ export function ItemsPage({ enabled }: { enabled: boolean }) {
   const [lowStock, setLowStock] = useState('0')
 
   const items = useQuery({
-    queryKey: ['items', search],
+    queryKey: ['items', debouncedSearch],
     queryFn: () =>
-      api<Item[]>(search.trim() ? `/items?q=${encodeURIComponent(search.trim())}` : '/items'),
+      api<Item[]>(
+        debouncedSearch.trim() ? `/items?q=${encodeURIComponent(debouncedSearch.trim())}` : '/items',
+      ),
     enabled,
   })
 

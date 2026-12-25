@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { INDIAN_STATES, api, fileToNormalizedJpegDataUrl, formatMoney } from '../lib/api'
@@ -28,6 +28,8 @@ export function DashboardPage({
     enabled,
   })
   const [editingId, setEditingId] = useState<string | null>(null)
+  const editingIdRef = useRef<string | null>(null)
+  const [brandingLoading, setBrandingLoading] = useState(false)
   const [name, setName] = useState('')
   const [gstin, setGstin] = useState('')
   const [phone, setPhone] = useState('')
@@ -45,7 +47,9 @@ export function DashboardPage({
   const [imageError, setImageError] = useState('')
 
   const resetForm = () => {
+    editingIdRef.current = null
     setEditingId(null)
+    setBrandingLoading(false)
     setName('')
     setGstin('')
     setPhone('')
@@ -63,7 +67,8 @@ export function DashboardPage({
     setImageError('')
   }
 
-  const startEdit = (business: BusinessMembership) => {
+  const startEdit = async (business: BusinessMembership) => {
+    editingIdRef.current = business.id
     setEditingId(business.id)
     setName(business.name)
     setGstin(business.gstin ?? '')
@@ -77,8 +82,8 @@ export function DashboardPage({
       state_code: business.address?.state_code ?? business.state_code ?? '',
       pincode: business.address?.pincode ?? '',
     })
-    setLogoDataUrl(business.logo_data_url ?? null)
-    setStampSignatureDataUrl(business.stamp_signature_data_url ?? null)
+    setLogoDataUrl(null)
+    setStampSignatureDataUrl(null)
     setBankAccountName(business.bank_account_name ?? '')
     setBankName(business.bank_name ?? '')
     setBankAccountNumber(business.bank_account_number ?? '')
@@ -86,6 +91,34 @@ export function DashboardPage({
     setBankBranch(business.bank_branch ?? '')
     setTermsAndConditions(business.terms_and_conditions ?? '')
     setImageError('')
+
+    if (business.has_logo || business.has_stamp_signature) {
+      setBrandingLoading(true)
+      try {
+        const full = await queryClient.fetchQuery({
+          queryKey: ['business-detail', business.id],
+          queryFn: () => api<Business>(`/businesses/${business.id}`),
+        })
+        if (editingIdRef.current === business.id) {
+          setLogoDataUrl(full.logo_data_url ?? null)
+          setStampSignatureDataUrl(full.stamp_signature_data_url ?? null)
+        }
+      } catch (error) {
+        if (editingIdRef.current === business.id) {
+          setImageError(
+            error instanceof Error
+              ? `Could not load existing branding images: ${error.message}`
+              : 'Could not load existing branding images',
+          )
+        }
+      } finally {
+        if (editingIdRef.current === business.id) {
+          setBrandingLoading(false)
+        }
+      }
+    } else {
+      setBrandingLoading(false)
+    }
   }
 
   const handleImagePick = async (
@@ -155,6 +188,7 @@ export function DashboardPage({
       const wasCreate = !editingId
       resetForm()
       queryClient.invalidateQueries({ queryKey: ['businesses'] })
+      queryClient.invalidateQueries({ queryKey: ['business-detail', business.id] })
       if (wasCreate) onBusinessCreated(business.id)
     },
   })
@@ -222,8 +256,8 @@ export function DashboardPage({
                     <td>
                       <small className="muted">
                         {[
-                          business.logo_data_url ? 'Logo' : null,
-                          business.stamp_signature_data_url ? 'Stamp & Sign' : null,
+                          business.has_logo ? 'Logo' : null,
+                          business.has_stamp_signature ? 'Stamp & Sign' : null,
                         ]
                           .filter(Boolean)
                           .join(', ') || 'None'}
@@ -456,10 +490,15 @@ export function DashboardPage({
           />
         </label>
 
+        {brandingLoading && <p className="muted">Loading saved logo and stamp...</p>}
         {imageError && <p className="error">{imageError}</p>}
         {save.isError && <p className="error">{save.error.message}</p>}
         <div className="inline-actions">
-          <button className="primary" type="submit" disabled={save.isPending}>
+          <button
+            className="primary"
+            type="submit"
+            disabled={save.isPending || brandingLoading}
+          >
             {editingId ? 'Save business profile' : 'Create business'}
           </button>
           {editingId && (
