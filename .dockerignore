@@ -1,0 +1,11 @@
+target/
+node_modules/
+apps/web/node_modules/
+apps/web/dist/
+.git/
+.github/
+.env
+.env.*
+!.env.example
+.neon/
+*.log
