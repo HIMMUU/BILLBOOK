@@ -120,6 +120,10 @@ function App() {
   const queryClient = useQueryClient()
   const toast = useToast()
   const [tab, setTab] = useState<AppTab>('dashboard')
+  const [editingDoc, setEditingDoc] = useState<{
+    id: string
+    mode: 'invoice' | 'quotation'
+  } | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [businessId, setBusinessId] = useState(localStorage.getItem('billbook-business-id') ?? '')
@@ -180,7 +184,15 @@ function App() {
   })
 
   const navigate = useCallback((nextTab: AppTab) => {
+    setEditingDoc(null)
     setTab(nextTab)
+    setDrawerOpen(false)
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }, [])
+
+  const openEditDocument = useCallback((id: string, mode: 'invoice' | 'quotation') => {
+    setEditingDoc({ id, mode })
+    setTab(mode === 'quotation' ? 'quotations' : 'sales')
     setDrawerOpen(false)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }, [])
@@ -470,10 +482,21 @@ function App() {
               />
             )}
             {tab === 'quotations' && (
-              <QuotationsPage enabled={Boolean(resolvedBusinessId)} business={activeBusiness} />
+              <QuotationsPage
+                enabled={Boolean(resolvedBusinessId)}
+                business={activeBusiness}
+                editingDocumentId={editingDoc?.mode === 'quotation' ? editingDoc.id : null}
+                onEditQuotation={(id) => openEditDocument(id, 'quotation')}
+                onCancelEdit={() => setEditingDoc(null)}
+              />
             )}
             {tab === 'sales' && (
-              <SalesPage enabled={Boolean(resolvedBusinessId)} business={activeBusiness} />
+              <SalesPage
+                enabled={Boolean(resolvedBusinessId)}
+                business={activeBusiness}
+                editingDocumentId={editingDoc?.mode === 'invoice' ? editingDoc.id : null}
+                onCancelEdit={() => setEditingDoc(null)}
+              />
             )}
             {tab === 'purchases' && <PurchasesPage enabled={Boolean(resolvedBusinessId)} />}
             {tab === 'returns' && (
@@ -485,7 +508,10 @@ function App() {
             {tab === 'expenses' && <ExpensesPage enabled={Boolean(resolvedBusinessId)} />}
             {tab === 'reports' && <ReportsPage enabled={Boolean(resolvedBusinessId)} />}
             {tab === 'transactions' && (
-              <TransactionsPage enabled={Boolean(resolvedBusinessId)} />
+              <TransactionsPage
+                enabled={Boolean(resolvedBusinessId)}
+                onEditDocument={openEditDocument}
+              />
             )}
             {tab === 'payments' && <PaymentsPage enabled={Boolean(resolvedBusinessId)} />}
           </Suspense>

@@ -5,6 +5,7 @@ import { EmptyState } from '../components/EmptyState'
 import {
   IconAlert,
   IconDownload,
+  IconEdit,
   IconList,
   IconSearch,
   IconWallet,
@@ -32,7 +33,13 @@ function buildTxPath(queryString: string, page: number, pageSize: number) {
   return `/transactions?${params.toString()}`
 }
 
-export function TransactionsPage({ enabled }: { enabled: boolean }) {
+export function TransactionsPage({
+  enabled,
+  onEditDocument,
+}: {
+  enabled: boolean
+  onEditDocument?: (id: string, mode: 'invoice' | 'quotation') => void
+}) {
   const queryClient = useQueryClient()
   const toast = useToast()
   const [search, setSearch] = useState('')
@@ -380,6 +387,13 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
                       transaction.status === 'finalized' &&
                       transaction.party_id !== null &&
                       due > 0
+                    const canEdit =
+                      Boolean(onEditDocument) &&
+                      ((transaction.document_type === 'quotation' &&
+                        transaction.status === 'draft') ||
+                        (transaction.document_type === 'invoice' &&
+                          transaction.status === 'finalized' &&
+                          transaction.amount_returned_minor === 0))
                     return (
                       <tr key={transaction.id}>
                         <td>
@@ -418,6 +432,22 @@ export function TransactionsPage({ enabled }: { enabled: boolean }) {
                               )}
                               PDF
                             </button>
+                            {canEdit && onEditDocument && (
+                              <button
+                                className="text-button"
+                                type="button"
+                                onClick={() =>
+                                  onEditDocument(
+                                    transaction.id,
+                                    transaction.document_type === 'quotation'
+                                      ? 'quotation'
+                                      : 'invoice',
+                                  )
+                                }
+                              >
+                                <IconEdit size={14} /> Edit
+                              </button>
+                            )}
                             {canRecordPayment && (
                               <button
                                 className="text-button"

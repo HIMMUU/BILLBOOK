@@ -65,9 +65,11 @@ struct HealthResponse {
         items::list_inventory,
         items::list_accounts,
         quotations::create_quotation,
+        quotations::update_quotation,
         quotations::list_quotations,
         quotations::convert_quotation_to_invoice,
         sales::finalize_invoice,
+        sales::update_invoice,
         documents::get_document_detail,
         documents::get_document_pdf,
         purchases::finalize_purchase,
@@ -459,6 +461,10 @@ async fn main() {
             get(quotations::list_quotations).post(quotations::create_quotation),
         )
         .route(
+            "/api/v1/quotations/{quotation_id}",
+            put(quotations::update_quotation),
+        )
+        .route(
             "/api/v1/quotations/{quotation_id}/convert",
             post(quotations::convert_quotation_to_invoice),
         )
@@ -471,6 +477,7 @@ async fn main() {
             get(documents::get_document_pdf),
         )
         .route("/api/v1/invoices/finalize", post(sales::finalize_invoice))
+        .route("/api/v1/invoices/{invoice_id}", put(sales::update_invoice))
         .route("/api/v1/purchases/finalize", post(purchases::finalize_purchase))
         .route(
             "/api/v1/purchases/{purchase_id}/returnable-lines",

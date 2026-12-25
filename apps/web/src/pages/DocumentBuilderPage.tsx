@@ -6,13 +6,14 @@ import {
   IconAlert,
   IconCheck,
   IconDownload,
+  IconEdit,
   IconFileText,
   IconPlus,
   IconReceipt,
   IconX,
 } from '../components/Icons'
 import { SetupRequired } from '../components/SetupRequired'
-import { TableSkeleton } from '../components/Skeleton'
+import { PageSkeleton, TableSkeleton } from '../components/Skeleton'
 import { useToast } from '../lib/useToast'
 import {
   GST_RATE_OPTIONS,
@@ -23,7 +24,7 @@ import {
   downloadFile,
   formatMoney,
 } from '../lib/api'
-import type { BusinessMembership, Invoice, Item, Party, Transaction } from '../types'
+import type { BusinessMembership, DocumentDetail, Invoice, Item, Party, Transaction } from '../types'
 
 type LineDraft = {
   key: string
@@ -71,45 +72,137 @@ function createCustomLine(): LineDraft {
   }
 }
 
+function linesFromDetail(detail: DocumentDetail): LineDraft[] {
+  if (detail.lines.length === 0) return [createCatalogLine()]
+  return detail.lines.map((line) => ({
+    key: line.id,
+    isCustom: line.item_id === null,
+    itemId: line.item_id ?? '',
+    itemName: line.item_name,
+    description: line.description ?? '',
+    hsnSac: line.hsn_sac ?? '',
+    unit: line.unit,
+    unitPrice: (line.unit_price_minor / 100).toFixed(2),
+    quantity: (line.quantity_minor / 1000).toString(),
+    discount: (line.discount_minor / 100).toFixed(2),
+    gstRate: (line.tax_rate_basis_points / 100).toString(),
+  }))
+}
+
 export function DocumentBuilderPage({
   enabled,
   mode,
   business,
+  editingDocumentId,
+  onEditDocument,
+  onCancelEdit,
 }: {
   enabled: boolean
   mode: 'invoice' | 'quotation'
   business?: BusinessMembership
+  editingDocumentId?: string | null
+  onEditDocument?: (id: string) => void
+  onCancelEdit?: () => void
+}) {
+  const [bannerDoc, setBannerDoc] = useState<{ doc: Invoice; message: string; isQuote: boolean } | null>(null)
+  const detailQuery = useQuery({
+    queryKey: ['document-detail', editingDocumentId],
+    queryFn: () => api<DocumentDetail>(`/documents/${editingDocumentId}`),
+    enabled: enabled && Boolean(editingDocumentId),
+  })
+
+  if (!enabled) return <SetupRequired />
+
+  if (editingDocumentId && detailQuery.isLoading) {
+    return <PageSkeleton />
+  }
+
+  if (editingDocumentId && detailQuery.isError) {
+    return (
+      <section className="page">
+        <div className="panel">
+          <div className="error-banner" role="alert">
+            <IconAlert size={16} />
+            <span>{detailQuery.error.message}</span>
+          </div>
+          {onCancelEdit && (
+            <button className="secondary-btn" type="button" onClick={onCancelEdit}>
+              Back to new {mode}
+            </button>
+          )}
+        </div>
+      </section>
+    )
+  }
+
+  const initialDoc = editingDocumentId ? (detailQuery.data ?? null) : null
+  const formKey = initialDoc ? `${mode}-edit-${initialDoc.id}-${initialDoc.grand_total_minor}` : `${mode}-new`
+
+  return (
+    <DocumentBuilderForm
+      key={formKey}
+      mode={mode}
+      business={business}
+      initialDoc={initialDoc}
+      bannerDoc={bannerDoc}
+      onBannerDoc={setBannerDoc}
+      onEditDocument={onEditDocument}
+      onCancelEdit={onCancelEdit}
+    />
+  )
+}
+
+function DocumentBuilderForm({
+  mode,
+  business,
+  initialDoc,
+  bannerDoc,
+  onBannerDoc,
+  onEditDocument,
+  onCancelEdit,
+}: {
+  mode: 'invoice' | 'quotation'
+  business?: BusinessMembership
+  initialDoc: DocumentDetail | null
+  bannerDoc: { doc: Invoice; message: string; isQuote: boolean } | null
+  onBannerDoc: (entry: { doc: Invoice; message: string; isQuote: boolean } | null) => void
+  onEditDocument?: (id: string) => void
+  onCancelEdit?: () => void
 }) {
   const isQuotation = mode === 'quotation'
+  const isEditing = initialDoc !== null
+  const existingPaidMinor = initialDoc?.amount_paid_minor ?? 0
+  const lockCustomer = !isQuotation && isEditing && existingPaidMinor > 0
+
   const queryClient = useQueryClient()
   const toast = useToast()
-  const [partyId, setPartyId] = useState('')
-  const [transactionDate, setTransactionDate] = useState(LOCAL_TODAY)
-  const [dueDate, setDueDate] = useState('')
-  const [placeOfSupply, setPlaceOfSupply] = useState('')
-  const [notes, setNotes] = useState('')
+  const [partyId, setPartyId] = useState(initialDoc?.party_id ?? '')
+  const [transactionDate, setTransactionDate] = useState(
+    initialDoc?.transaction_date ?? LOCAL_TODAY,
+  )
+  const [dueDate, setDueDate] = useState(initialDoc?.due_date ?? '')
+  const [placeOfSupply, setPlaceOfSupply] = useState(initialDoc?.place_of_supply ?? '')
+  const [notes, setNotes] = useState(initialDoc?.notes ?? '')
   const [amountPaid, setAmountPaid] = useState('0')
   const [paymentMode, setPaymentMode] = useState('cash')
-  const [lines, setLines] = useState<LineDraft[]>(() => [createCatalogLine()])
+  const [lines, setLines] = useState<LineDraft[]>(() =>
+    initialDoc ? linesFromDetail(initialDoc) : [createCatalogLine()],
+  )
   const [idempotencyKey, setIdempotencyKey] = useState('')
-  const [createdDoc, setCreatedDoc] = useState<Invoice | null>(null)
   const [downloadingId, setDownloadingId] = useState<string | null>(null)
-  const [actionMessage, setActionMessage] = useState('')
 
   const items = useQuery({
     queryKey: ['items', '', 0, 500],
     queryFn: () => api<Item[]>('/items?limit=500&offset=0'),
-    enabled,
   })
   const parties = useQuery({
     queryKey: ['parties', '', 0, 500],
     queryFn: () => api<Party[]>('/parties?limit=500&offset=0'),
-    enabled,
   })
   const quotations = useQuery({
     queryKey: ['quotations'],
     queryFn: () => api<Transaction[]>('/quotations'),
-    enabled: enabled && isQuotation,
+    enabled: isQuotation,
   })
 
   const customers = (parties.data ?? []).filter(
@@ -168,12 +261,12 @@ export function DocumentBuilderPage({
   const taxMinor = cgstMinor + sgstMinor + igstMinor
   const totalMinor = subtotalMinor + taxMinor
   const allLinesValid = calculatedLines.length > 0 && calculatedLines.every((l) => l.valid)
-  const paidMinor = Math.round(Number(amountPaid || '0') * 100)
+  const paidMinor = isEditing ? existingPaidMinor : Math.round(Number(amountPaid || '0') * 100)
   const balanceMinor = Math.max(totalMinor - (Number.isFinite(paidMinor) ? paidMinor : 0), 0)
+  const belowAlreadyPaid = !isQuotation && isEditing && totalMinor < existingPaidMinor
 
   const resetKey = () => {
     setIdempotencyKey('')
-    setActionMessage('')
   }
 
   const updateLine = (key: string, patch: Partial<LineDraft>) => {
@@ -200,46 +293,73 @@ export function DocumentBuilderPage({
     })
   }
 
-  const create = useMutation({
-    mutationFn: (requestKey: string) =>
-      api<Invoice>(isQuotation ? '/quotations' : '/invoices/finalize', {
+  const invalidateAll = (docId?: string) => {
+    queryClient.invalidateQueries({ queryKey: ['transactions'] })
+    queryClient.invalidateQueries({ queryKey: ['quotations'] })
+    queryClient.invalidateQueries({ queryKey: ['payments'] })
+    queryClient.invalidateQueries({ queryKey: ['inventory'] })
+    queryClient.invalidateQueries({ queryKey: ['report-summary'] })
+    queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
+    queryClient.invalidateQueries({ queryKey: ['financial-statements'] })
+    queryClient.invalidateQueries({ queryKey: ['sales-summary'] })
+    queryClient.invalidateQueries({ queryKey: ['party-ledger'] })
+    if (docId) {
+      queryClient.invalidateQueries({ queryKey: ['document-detail', docId] })
+    }
+  }
+
+  const save = useMutation({
+    mutationFn: (requestKey: string) => {
+      const payload = {
+        party_id: partyId || null,
+        transaction_date: transactionDate,
+        due_date: dueDate || null,
+        place_of_supply: placeOfSupply || derivedPartyState || null,
+        amount_paid_minor: isQuotation || isEditing ? 0 : paidMinor,
+        payment_mode: isQuotation || isEditing ? 'cash' : paymentMode,
+        notes: notes.trim() || null,
+        lines: calculatedLines.map((line) => ({
+          item_id: line.isCustom ? null : line.itemId,
+          item_name: line.itemName.trim() || null,
+          description: line.description.trim() || null,
+          hsn_sac: line.hsnSac.trim() || null,
+          unit: line.unit.trim() || 'pcs',
+          unit_price_minor: line.unitPriceMinor,
+          tax_rate_basis_points: line.taxBps,
+          quantity_minor: line.qtyMinor,
+          discount_minor: line.discountMinor,
+        })),
+      }
+      if (initialDoc) {
+        return api<Invoice>(
+          isQuotation ? `/quotations/${initialDoc.id}` : `/invoices/${initialDoc.id}`,
+          {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          },
+        )
+      }
+      return api<Invoice>(isQuotation ? '/quotations' : '/invoices/finalize', {
         method: 'POST',
         headers: { 'Idempotency-Key': requestKey },
-        body: JSON.stringify({
-          party_id: partyId || null,
-          transaction_date: transactionDate,
-          due_date: dueDate || null,
-          place_of_supply: placeOfSupply || derivedPartyState || null,
-          amount_paid_minor: isQuotation ? 0 : paidMinor,
-          payment_mode: isQuotation ? 'cash' : paymentMode,
-          notes: notes.trim() || null,
-          lines: calculatedLines.map((line) => ({
-            item_id: line.isCustom ? null : line.itemId,
-            item_name: line.itemName.trim() || null,
-            description: line.description.trim() || null,
-            hsn_sac: line.hsnSac.trim() || null,
-            unit: line.unit.trim() || 'pcs',
-            unit_price_minor: line.unitPriceMinor,
-            tax_rate_basis_points: line.taxBps,
-            quantity_minor: line.qtyMinor,
-            discount_minor: line.discountMinor,
-          })),
-        }),
-      }),
+        body: JSON.stringify(payload),
+      })
+    },
     onSuccess: (doc) => {
-      setCreatedDoc(doc)
       setIdempotencyKey('')
-      const msg = isQuotation
-        ? `Quotation ${doc.document_number} created.`
-        : `Invoice ${doc.document_number} finalized.`
-      setActionMessage(msg)
+      const msg = initialDoc
+        ? isQuotation
+          ? `Quotation ${doc.document_number} updated.`
+          : `Invoice ${doc.document_number} updated (stock & ledger reposted).`
+        : isQuotation
+          ? `Quotation ${doc.document_number} created.`
+          : `Invoice ${doc.document_number} finalized.`
+      onBannerDoc({ doc, message: msg, isQuote: isQuotation && doc.status !== 'finalized' })
       toast.success(msg)
-      queryClient.invalidateQueries({ queryKey: ['transactions'] })
-      queryClient.invalidateQueries({ queryKey: ['quotations'] })
-      queryClient.invalidateQueries({ queryKey: ['payments'] })
-      queryClient.invalidateQueries({ queryKey: ['inventory'] })
-      queryClient.invalidateQueries({ queryKey: ['report-summary'] })
-      queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
+      invalidateAll(doc.id)
+      if (initialDoc && onCancelEdit) {
+        onCancelEdit()
+      }
     },
     onError: (err: Error) => toast.error(err.message),
   })
@@ -256,15 +376,10 @@ export function DocumentBuilderPage({
         }),
       }),
     onSuccess: (invoice) => {
-      setCreatedDoc(invoice)
       const msg = `Converted quotation to Invoice ${invoice.document_number}.`
-      setActionMessage(msg)
+      onBannerDoc({ doc: invoice, message: msg, isQuote: false })
       toast.success(msg)
-      queryClient.invalidateQueries({ queryKey: ['quotations'] })
-      queryClient.invalidateQueries({ queryKey: ['transactions'] })
-      queryClient.invalidateQueries({ queryKey: ['inventory'] })
-      queryClient.invalidateQueries({ queryKey: ['report-summary'] })
-      queryClient.invalidateQueries({ queryKey: ['trial-balance'] })
+      invalidateAll(invoice.id)
     },
     onError: (err: Error) => toast.error(err.message),
   })
@@ -287,86 +402,116 @@ export function DocumentBuilderPage({
     if (!allLinesValid) return
     const key = idempotencyKey || crypto.randomUUID()
     setIdempotencyKey(key)
-    create.mutate(key)
+    save.mutate(key)
   }
 
   const submitDisabled =
-    create.isPending ||
+    save.isPending ||
     !allLinesValid ||
     totalMinor <= 0 ||
-    (!isQuotation && (!Number.isFinite(paidMinor) || paidMinor > totalMinor))
-
-  if (!enabled) return <SetupRequired />
+    belowAlreadyPaid ||
+    (!isQuotation && !isEditing && (!Number.isFinite(paidMinor) || paidMinor > totalMinor))
 
   return (
     <section className="page">
       <div className="page-header">
         <div className="page-header-copy">
-          <h1>{isQuotation ? 'Quotations' : 'Create Tax Invoice'}</h1>
+          <h1>
+            {initialDoc
+              ? `Edit ${isQuotation ? 'Quotation' : 'Invoice'} ${initialDoc.document_number ?? ''}`
+              : isQuotation
+                ? 'Quotations'
+                : 'Create Tax Invoice'}
+          </h1>
           <p className="page-subtitle">
-            {isQuotation
-              ? 'Draft quotations with catalog or custom items, export branded PDFs, and convert to invoices in one click.'
-              : 'Issue GST-compliant invoices with live tax splits, partial payment capture, and instant A4 PDF export.'}
+            {initialDoc
+              ? isQuotation
+                ? 'Modify line items, taxes, dates, or customer details before converting this quotation.'
+                : 'Editing keeps the invoice number intact, reverses prior stock/ledger entries, and reposts balanced entries with a full audit log.'
+              : isQuotation
+                ? 'Draft quotations with catalog or custom items, export branded PDFs, and convert to invoices in one click.'
+                : 'Issue GST-compliant invoices with live tax splits, partial payment capture, and instant A4 PDF export.'}
           </p>
         </div>
-        <span className={`gst-mode-badge ${isInterState ? '' : 'intra'}`}>
-          {isInterState ? 'Inter-state · IGST' : 'Intra-state · CGST + SGST'}
-        </span>
+        <div className="inline-actions">
+          <span className={`gst-mode-badge ${isInterState ? '' : 'intra'}`}>
+            {isInterState ? 'Inter-state · IGST' : 'Intra-state · CGST + SGST'}
+          </span>
+          {initialDoc && onCancelEdit && (
+            <button className="secondary-btn" type="button" onClick={onCancelEdit}>
+              <IconX size={15} /> Cancel edit
+            </button>
+          )}
+        </div>
       </div>
 
-      {createdDoc && (
+      {initialDoc && (
+        <div className="warning" role="status">
+          <IconEdit size={16} />
+          <span>
+            Editing <strong>{initialDoc.document_number}</strong>.
+            {!isQuotation && existingPaidMinor > 0
+              ? ` Already paid: ${formatMoney(existingPaidMinor)} — recorded payments stay attached.`
+              : ''}
+          </span>
+        </div>
+      )}
+
+      {bannerDoc && (
         <article className="panel success-card" role="status">
           <div className="panel-header" style={{ marginBottom: 8 }}>
             <h2 className="inline-actions" style={{ margin: 0, color: 'var(--brand-800)' }}>
               <IconCheck size={18} />
-              <span>{actionMessage || `Saved ${createdDoc.document_number}`}</span>
+              <span>{bannerDoc.message}</span>
             </h2>
             <button
               className="ghost-btn"
               type="button"
-              onClick={() => setCreatedDoc(null)}
+              onClick={() => onBannerDoc(null)}
               aria-label="Dismiss confirmation"
             >
               <IconX size={16} />
             </button>
           </div>
           <p className="muted" style={{ marginBottom: 14 }}>
-            Taxable: {formatMoney(createdDoc.subtotal_minor)} ·{' '}
-            {createdDoc.igst_minor > 0
-              ? `IGST: ${formatMoney(createdDoc.igst_minor)}`
-              : `CGST: ${formatMoney(createdDoc.cgst_minor)} · SGST: ${formatMoney(createdDoc.sgst_minor)}`}{' '}
-            · <strong>Total: {formatMoney(createdDoc.grand_total_minor)}</strong>
+            Taxable: {formatMoney(bannerDoc.doc.subtotal_minor)} ·{' '}
+            {bannerDoc.doc.igst_minor > 0
+              ? `IGST: ${formatMoney(bannerDoc.doc.igst_minor)}`
+              : `CGST: ${formatMoney(bannerDoc.doc.cgst_minor)} · SGST: ${formatMoney(bannerDoc.doc.sgst_minor)}`}{' '}
+            · <strong>Total: {formatMoney(bannerDoc.doc.grand_total_minor)}</strong>
           </p>
           <div className="inline-actions">
             <button
               className="primary"
               type="button"
-              disabled={downloadingId === createdDoc.id}
+              disabled={downloadingId === bannerDoc.doc.id}
               onClick={() =>
                 handleDownloadPdf(
-                  createdDoc.id,
-                  createdDoc.document_number,
-                  isQuotation && createdDoc.status !== 'finalized' ? 'quotation' : 'invoice',
+                  bannerDoc.doc.id,
+                  bannerDoc.doc.document_number,
+                  bannerDoc.isQuote ? 'quotation' : 'invoice',
                 )
               }
             >
-              {downloadingId === createdDoc.id ? (
+              {downloadingId === bannerDoc.doc.id ? (
                 <span className="btn-spinner" aria-hidden="true" />
               ) : (
                 <IconDownload size={15} />
               )}
               Download PDF
             </button>
-            {isQuotation && createdDoc.status !== 'finalized' && createdDoc.status !== 'converted' && (
-              <button
-                className="secondary-btn"
-                type="button"
-                disabled={convert.isPending}
-                onClick={() => convert.mutate(createdDoc.id)}
-              >
-                Convert to invoice
-              </button>
-            )}
+            {bannerDoc.isQuote &&
+              bannerDoc.doc.status !== 'finalized' &&
+              bannerDoc.doc.status !== 'converted' && (
+                <button
+                  className="secondary-btn"
+                  type="button"
+                  disabled={convert.isPending}
+                  onClick={() => convert.mutate(bannerDoc.doc.id)}
+                >
+                  Convert to invoice
+                </button>
+              )}
           </div>
         </article>
       )}
@@ -380,6 +525,7 @@ export function DocumentBuilderPage({
                 Customer
                 <select
                   value={partyId}
+                  disabled={lockCustomer}
                   onChange={(event) => {
                     setPartyId(event.target.value)
                     resetKey()
@@ -393,6 +539,9 @@ export function DocumentBuilderPage({
                     </option>
                   ))}
                 </select>
+                {lockCustomer && (
+                  <small className="muted">Locked because payments are already recorded.</small>
+                )}
               </label>
               <label>
                 {isQuotation ? 'Quotation date' : 'Invoice date'}
@@ -434,7 +583,7 @@ export function DocumentBuilderPage({
                   ))}
                 </select>
               </label>
-              {!isQuotation && (
+              {!isQuotation && !isEditing && (
                 <>
                   <label>
                     Paid now (₹)
@@ -743,7 +892,7 @@ export function DocumentBuilderPage({
             {!isQuotation && (
               <>
                 <div className="totals-row">
-                  <span>Paid now</span>
+                  <span>{isEditing ? 'Already paid' : 'Paid now'}</span>
                   <strong>
                     {Number.isFinite(paidMinor) ? formatMoney(paidMinor) : formatMoney(0)}
                   </strong>
@@ -756,7 +905,7 @@ export function DocumentBuilderPage({
             )}
           </div>
 
-          {!isQuotation && totalMinor > 0 && (
+          {!isQuotation && !isEditing && totalMinor > 0 && (
             <button
               className="secondary-btn"
               type="button"
@@ -769,30 +918,56 @@ export function DocumentBuilderPage({
             </button>
           )}
 
-          {!isQuotation && paidMinor > totalMinor && (
+          {!isQuotation && isEditing && (
+            <p className="muted" style={{ margin: 0 }}>
+              Existing payments remain attached. Record more payments from Transactions → Pay.
+            </p>
+          )}
+
+          {belowAlreadyPaid && (
+            <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
+              <IconAlert size={15} />
+              <span>Total cannot be less than already paid ({formatMoney(existingPaidMinor)}).</span>
+            </div>
+          )}
+
+          {!isQuotation && !isEditing && paidMinor > totalMinor && (
             <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
               <IconAlert size={15} />
               <span>Paid amount exceeds total.</span>
             </div>
           )}
 
-          {create.isError && (
+          {save.isError && (
             <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
               <IconAlert size={15} />
-              <span>{create.error.message}</span>
+              <span>{save.error.message}</span>
             </div>
           )}
 
           <button className="primary" type="submit" disabled={submitDisabled}>
-            {create.isPending ? (
+            {save.isPending ? (
               <span className="btn-spinner" aria-hidden="true" />
+            ) : isEditing ? (
+              <IconEdit size={16} />
             ) : isQuotation ? (
               <IconFileText size={16} />
             ) : (
               <IconReceipt size={16} />
             )}
-            {isQuotation ? 'Create quotation' : 'Finalize invoice'}
+            {isEditing
+              ? isQuotation
+                ? 'Save quotation'
+                : 'Save invoice changes'
+              : isQuotation
+                ? 'Create quotation'
+                : 'Finalize invoice'}
           </button>
+          {isEditing && onCancelEdit && (
+            <button className="secondary-btn" type="button" onClick={onCancelEdit}>
+              Cancel
+            </button>
+          )}
         </aside>
       </form>
 
@@ -852,6 +1027,15 @@ export function DocumentBuilderPage({
                           </td>
                           <td style={{ textAlign: 'right' }}>
                             <div className="table-actions">
+                              {q.status === 'draft' && onEditDocument && (
+                                <button
+                                  className="text-button"
+                                  type="button"
+                                  onClick={() => onEditDocument(q.id)}
+                                >
+                                  <IconEdit size={14} /> Edit
+                                </button>
+                              )}
                               <button
                                 className="text-button"
                                 type="button"

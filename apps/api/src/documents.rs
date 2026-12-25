@@ -130,6 +130,7 @@ pub struct DocumentPaymentDetail {
 #[derive(Serialize, ToSchema)]
 pub struct DocumentDetail {
     pub id: Uuid,
+    pub party_id: Option<Uuid>,
     pub document_type: String,
     pub document_number: Option<String>,
     pub status: String,
@@ -1074,6 +1075,7 @@ async fn load_document_detail(
 
     Ok(DocumentDetail {
         id: header.id,
+        party_id: header.party_id,
         document_type: header.document_type,
         document_number: header.document_number,
         status: header.status,

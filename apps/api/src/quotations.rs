@@ -445,3 +445,155 @@ pub async fn convert_quotation_to_invoice(
     tx.commit().await.map_err(database_error)?;
     Ok((StatusCode::CREATED, Json(invoice)))
 }
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/quotations/{quotation_id}",
+    params(("quotation_id" = Uuid, Path, description = "Quotation ID to update")),
+    request_body = InvoiceCreate,
+    responses((status = 200, description = "Quotation updated", body = Invoice))
+)]
+pub async fn update_quotation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(quotation_id): AxumPath<Uuid>,
+    Json(input): Json<InvoiceCreate>,
+) -> Result<Json<Invoice>, ApiError> {
+    let db = state.db.as_ref().ok_or_else(service_unavailable)?;
+    let member = verified_writer_member(
+        db,
+        &state,
+        &headers,
+        &["owner", "admin", "salesperson", "accountant"],
+    )
+    .await?;
+    if input.lines.is_empty() {
+        return Err(bad_request("Quotation must contain at least one line"));
+    }
+
+    let mut tx = db.begin().await.map_err(database_error)?;
+    let existing = sqlx::query_as::<_, (String, Option<String>, Option<Uuid>, i64)>(
+        r#"SELECT status, document_number, party_id, grand_total_minor
+           FROM transactions
+           WHERE id = $1 AND business_id = $2 AND document_type = 'quotation'
+           FOR UPDATE"#,
+    )
+    .bind(quotation_id)
+    .bind(member.business_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(database_error)?
+    .ok_or_else(|| not_found("Quotation not found"))?;
+
+    let (status, document_number, old_party_id, old_grand_total) = existing;
+    if status == "converted" {
+        return Err(conflict(
+            "Converted quotations cannot be edited. Edit the resulting invoice instead.",
+        ));
+    }
+    if status == "cancelled" {
+        return Err(bad_request("Cannot edit a cancelled quotation"));
+    }
+
+    if let Some(party_id) = input.party_id {
+        let party_type = sqlx::query_scalar::<_, String>(
+            r#"SELECT party_type FROM parties
+               WHERE id = $1 AND business_id = $2 AND deleted_at IS NULL"#,
+        )
+        .bind(party_id)
+        .bind(member.business_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| not_found("Party not found"))?;
+        if !matches!(party_type.as_str(), "customer" | "both") {
+            return Err(bad_request("A quotation can only be assigned to a customer"));
+        }
+    }
+
+    let resolved = resolve_document_lines(
+        &mut tx,
+        member.business_id,
+        input.party_id,
+        input.place_of_supply.as_deref(),
+        &input.lines,
+    )
+    .await?;
+
+    sqlx::query(
+        r#"UPDATE transactions
+           SET party_id = $3,
+               transaction_date = $4,
+               due_date = $5,
+               subtotal_minor = $6,
+               discount_minor = $7,
+               tax_minor = $8,
+               cgst_minor = $9,
+               sgst_minor = $10,
+               igst_minor = $11,
+               grand_total_minor = $12,
+               place_of_supply = $13,
+               notes = $14,
+               updated_at = NOW()
+           WHERE id = $1 AND business_id = $2"#,
+    )
+    .bind(quotation_id)
+    .bind(member.business_id)
+    .bind(input.party_id)
+    .bind(input.transaction_date)
+    .bind(input.due_date)
+    .bind(resolved.subtotal_minor)
+    .bind(resolved.discount_minor)
+    .bind(resolved.tax_minor)
+    .bind(resolved.cgst_minor)
+    .bind(resolved.sgst_minor)
+    .bind(resolved.igst_minor)
+    .bind(resolved.grand_total_minor)
+    .bind(&resolved.place_of_supply)
+    .bind(input.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    .execute(&mut *tx)
+    .await
+    .map_err(database_error)?;
+
+    sqlx::query(r#"DELETE FROM transaction_lines WHERE transaction_id = $1"#)
+        .bind(quotation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+
+    insert_transaction_lines(&mut tx, quotation_id, &resolved.lines).await?;
+
+    let quotation = Invoice {
+        id: quotation_id,
+        document_number: document_number.clone(),
+        status,
+        subtotal_minor: resolved.subtotal_minor,
+        cgst_minor: resolved.cgst_minor,
+        sgst_minor: resolved.sgst_minor,
+        igst_minor: resolved.igst_minor,
+        tax_minor: resolved.tax_minor,
+        grand_total_minor: resolved.grand_total_minor,
+    };
+
+    write_audit_log(
+        &mut *tx,
+        AuditLogEntry {
+            business_id: member.business_id,
+            actor_user_id: member.user_id,
+            action: "update",
+            entity_type: "quotation",
+            entity_id: Some(quotation_id),
+            before_data: Some(serde_json::json!({
+                "document_number": document_number,
+                "party_id": old_party_id,
+                "grand_total_minor": old_grand_total,
+            })),
+            after_data: serde_json::to_value(&quotation).ok(),
+            idempotency_key: None,
+        },
+    )
+    .await?;
+
+    tx.commit().await.map_err(database_error)?;
+    Ok(Json(quotation))
+}

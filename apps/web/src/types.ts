@@ -149,6 +149,48 @@ export type Invoice = {
   grand_total_minor: number
 }
 
+export type DocumentLineDetail = {
+  id: string
+  item_id: string | null
+  item_name: string
+  description: string | null
+  hsn_sac: string | null
+  quantity_minor: number
+  unit: string
+  unit_price_minor: number
+  discount_minor: number
+  taxable_minor: number
+  tax_rate_basis_points: number
+  cgst_minor: number
+  sgst_minor: number
+  igst_minor: number
+  tax_minor: number
+  line_total_minor: number
+}
+
+export type DocumentDetail = {
+  id: string
+  party_id: string | null
+  document_type: string
+  document_number: string | null
+  status: string
+  payment_status: string
+  transaction_date: string
+  due_date: string | null
+  place_of_supply: string | null
+  subtotal_minor: number
+  discount_minor: number
+  cgst_minor: number
+  sgst_minor: number
+  igst_minor: number
+  tax_minor: number
+  grand_total_minor: number
+  amount_paid_minor: number
+  amount_returned_minor: number
+  notes: string | null
+  lines: DocumentLineDetail[]
+}
+
 export type ReturnableLine = {
   source_line_id: string
   item_id: string | null
